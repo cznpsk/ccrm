@@ -2,6 +2,10 @@
 # (irm | iex ใน PS 5.1 อ่านเป็น Latin-1 ทำภาษาไทย/BOM เพี้ยน)
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
+# ปิดแถบ progress ของ Invoke-WebRequest — ไฟล์นี้รันด้วย -File (powershell ใหม่ ไม่ได้ค่าจาก install.ps1)
+# แถบ progress ของ PS 5.1 จำ/คืนช่องจอใต้ตัวมันด้วย CHAR_INFO (ช่องละ 1 ตัวอักษร UTF-16) — Windows Terminal
+# เก็บสระ/วรรณยุกต์ไทยรวมเป็นกลุ่มในช่องเดียว พอคืนช่องกลายเป็น � (บรรทัดไทยที่อยู่ใต้แถบเพี้ยน)
+$ProgressPreference = 'SilentlyContinue'
 
 $raw = 'https://github.com/cznpsk/ccrm/releases/latest/download'
 $dir = if ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { $null }

@@ -28,6 +28,12 @@ const VER: &str = match option_env!("CCRM_VER") {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let ctx = Ctx::new();
+    // Windows: update เปลี่ยนชื่อ exe ที่รันอยู่เป็น ccrm.exe.old (ลบตอนรันไม่ได้) — รอบถัดไปลบทิ้งเงียบๆ
+    // ข้ามคำสั่งภายในที่ fzf เรียกถี่ (--list/--hdr/--tab)
+    #[cfg(windows)]
+    if !args.first().map(|a| a.starts_with("--")).unwrap_or(false) {
+        win::clean_old_exe();
+    }
     match args.first().map(String::as_str) {
         None => ui(&ctx),
         Some("--list") => {
@@ -594,6 +600,25 @@ pub(crate) mod win {
             SetConsoleCP(65001);
         }
         enable_vt();
+    }
+
+    /// ลบ ccrm.exe.old* ข้างตัว exe (best effort) — ไม่แตะไฟล์ที่กำลังรันอยู่ (ตัวมันเองตอนเพิ่งอัปเดต)
+    pub fn clean_old_exe() {
+        let Ok(me) = std::env::current_exe() else { return };
+        let Some(dir) = me.parent() else { return };
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let me_l = me.to_string_lossy().to_lowercase();
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            if !n.starts_with("ccrm.exe.old") {
+                continue;
+            }
+            let p = e.path();
+            if p.to_string_lossy().to_lowercase() == me_l {
+                continue;
+            }
+            let _ = std::fs::remove_file(&p);
+        }
     }
 
     static OLD_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
