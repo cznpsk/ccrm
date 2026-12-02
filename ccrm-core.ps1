@@ -1631,7 +1631,7 @@ if ($PreviewLine) {
   exit 0
 }
 
-$ver = 53
+$ver = 54
 $verCache = Join-Path $env:LOCALAPPDATA 'ccrm-latest'
 # เช็คเวอร์ชันใหม่ทุกครั้งที่เปิด (รอไม่เกิน 3 วิ) — เน็ตหลุดใช้ค่าล่าสุดที่จำไว้
 $latest = $null
@@ -1728,10 +1728,27 @@ if (-not $picked) {
   exit 0
 }
 
+# v54: codex เด้งทันทีเพราะ background daemon พัง/หาย — ลองซ่อม daemon แล้วเปิดใหม่ ไม่ได้ค่อยเปิดแบบ --no-daemon
+function Invoke-Codex([string[]]$a) {
+  $t0 = Get-Date
+  & codex @a
+  if ($LASTEXITCODE -eq 0 -or ((Get-Date) - $t0).TotalSeconds -gt 20) { return }
+  Write-Host ''
+  Write-Host "Codex ปิดทันที (exit $LASTEXITCODE) — ลองซ่อมตัวรันเบื้องหลังแล้วเปิดใหม่..."
+  & codex app-server daemon start 2>&1 | Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
+  $t0 = Get-Date
+  & codex @a
+  if ($LASTEXITCODE -eq 0 -or ((Get-Date) - $t0).TotalSeconds -gt 20) { return }
+  Write-Host ''
+  Write-Host 'ยังไม่ได้ — เปิดแบบไม่ใช้ตัวรันเบื้องหลัง (--no-daemon)...'
+  & codex @a --no-daemon
+  if ($LASTEXITCODE -ne 0) { Write-Host ''; Read-Host "Codex เปิดไม่ได้ (exit $LASTEXITCODE) — แคปข้อความข้างบนส่งมา แล้วกด Enter" | Out-Null }
+}
+
 $first = Repair-FzfOut ([string]@($picked)[0])
 # เริ่มแชทใหม่ในโฟลเดอร์ที่สั่ง ccrm
 if ($first -eq '@new-claude') { & claude --dangerously-skip-permissions; exit 0 }
-if ($first -eq '@new-codex') { & codex --yolo; exit 0 }
+if ($first -eq '@new-codex') { Invoke-Codex @('--yolo'); exit 0 }
 $picked = $first
 $fields = $picked -split "`t"
 $spath = $fields[0]
@@ -1749,7 +1766,7 @@ switch ($tag) {
     # เปิดด้วยที่เก็บที่ session นั้นอยู่ (ที่ปกติหรือที่ตั้งผ่าน CODEX_HOME)
     $root = Get-CodexRoot $spath
     if ($root -ieq (Join-Path $HOME '.codex')) { Remove-Item Env:CODEX_HOME -ErrorAction SilentlyContinue } else { $env:CODEX_HOME = $root }
-    & codex resume $id --yolo
+    Invoke-Codex @('resume', $id, '--yolo')
   }
   'kimi' {
     $id = Split-Path -Leaf $spath
