@@ -663,33 +663,17 @@ pub(crate) mod mac {
             println!("วอลต์ล็อกอยู่ — สั่ง ccrm unlock ก่อน");
             return 1;
         }
-        let cwd_path = ctx.vault_mp().join(".ccrm/cwd3.tsv");
+        let cwd_path = ctx.vault_mp().join(".ccrm/cwd4.tsv");
         if let Some(d) = cwd_path.parent() {
             let _ = fs::create_dir_all(d);
         }
-        let _ = fs::OpenOptions::new().create(true).append(true).open(&cwd_path);
         println!("กำลังหาโฟลเดอร์ที่แชททุกตัวใช้ทำงาน ...");
         lp_flush();
-        let mut cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for l in list::read_lines(&cwd_path) {
-            if let Some((a, b)) = l.split_once('\t') {
-                cache.entry(a.to_string()).or_insert_with(|| b.to_string());
-            }
-        }
+        let mut cache = list::CwdCache::load(cwd_path);
         // โฟลเดอร์หลักของแต่ละแชท (cache เดียวกับรายการ ccrm) → นับจำนวนแชท เรียงตาม path (sort | uniq -c)
         let mut cnt: std::collections::BTreeMap<Vec<u8>, (usize, String)> = std::collections::BTreeMap::new();
         for it in list::collect(ctx) {
-            let f = p2s(&it.f);
-            let cw = match cache.get(&f) {
-                Some(c) => c.clone(),
-                None => {
-                    let c = list::cwd_of(ctx, &it).replace(['\t', '\n'], " ");
-                    let c = if c.is_empty() { "-".to_string() } else { c };
-                    list::append(&cwd_path, &format!("{}\t{}", f, c));
-                    cache.insert(f, c.clone());
-                    c
-                }
-            };
+            let cw = cache.get(ctx, &it);
             if cw.is_empty() || cw == "-" {
                 continue;
             }
@@ -1577,26 +1561,11 @@ mod win {
             list::Tag::Gemini => 3,
         };
         items.sort_by_cached_key(|i| (grp(i.tag), p2s(&i.f).to_lowercase()));
-        let cwd_file = ctx.home.join(".claude").join(".ccrm").join("cwd3.tsv");
-        let mut cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for ln in read_lines(&cwd_file) {
-            if let Some((a, b)) = ln.split_once('\t') {
-                cache.insert(a.to_string(), b.to_string());
-            }
-        }
-        let mut new_lines = String::new();
+        let mut cache = list::CwdCache::load(ctx.home.join(".claude").join(".ccrm").join("cwd4.tsv"));
         let mut order: Vec<String> = vec![];
         let mut count: std::collections::HashMap<String, (String, usize)> = std::collections::HashMap::new();
         for it in &items {
-            let f = p2s(&it.f);
-            let cw = match cache.get(&f) {
-                Some(c) => c.clone(),
-                None => {
-                    let c = list::cwd_of(ctx, it).replace(['\t', '\r', '\n'], " ");
-                    new_lines.push_str(&format!("{}\t{}\r\n", f, if c.is_empty() { "-" } else { &c }));
-                    c
-                }
-            };
+            let cw = cache.get(ctx, it);
             if cw.is_empty() || cw == "-" {
                 continue;
             }
@@ -1608,14 +1577,6 @@ mod win {
                     count.insert(key.clone(), (cw, 1));
                     order.push(key);
                 }
-            }
-        }
-        if !new_lines.is_empty() {
-            if let Some(d) = cwd_file.parent() {
-                let _ = fs::create_dir_all(d);
-            }
-            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&cwd_file) {
-                let _ = f.write_all(new_lines.as_bytes());
             }
         }
         for a in extra.iter().filter(|s| !s.is_empty()) {

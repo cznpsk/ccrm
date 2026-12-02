@@ -224,15 +224,15 @@ impl Ctx {
     pub fn cwd_cache(&self, vault_on: bool) -> PathBuf {
         #[cfg(windows)]
         let p = if vault_on {
-            self.home.join(".claude").join(".ccrm").join("cwd3.tsv")
+            self.home.join(".claude").join(".ccrm").join("cwd4.tsv")
         } else {
-            self.lad.join("ccrm-cwd3.tsv")
+            self.lad.join("ccrm-cwd4.tsv")
         };
         #[cfg(not(windows))]
         let p = if vault_on {
-            self.vault_mp().join(".ccrm").join("cwd3.tsv")
+            self.vault_mp().join(".ccrm").join("cwd4.tsv")
         } else {
-            self.home.join(".cache").join("ccrm-cwd3.tsv")
+            self.home.join(".cache").join("ccrm-cwd4.tsv")
         };
         touch(&p);
         p

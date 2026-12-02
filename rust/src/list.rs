@@ -816,6 +816,69 @@ pub fn append(p: &Path, line: &str) {
     }
 }
 
+/// cache โฟลเดอร์หลักของแชท (cwd4.tsv): path<TAB>ขนาดไฟล์แชท<TAB>cwd — ใช้ร่วมกับสคริปต์ (bash/PS) รูปแบบเดียวกัน
+/// "-" หรือ ~ = ตอนจำยังไม่เจอโฟลเดอร์อื่น (แชทเริ่มที่ ~ แล้วค่อย cd เข้าโปรเจกต์) — ไฟล์แชทโตเมื่อไหร่คิดใหม่
+/// รายการซ้ำ path เดียวกัน = บรรทัดหลังสุดชนะ · cwd3.tsv รุ่นก่อนย้ายมาครั้งแรกด้วยขนาด 0 (แถว -/~ จะถูกคิดใหม่ 1 รอบ)
+pub struct CwdCache {
+    pub path: PathBuf,
+    map: HashMap<String, (u64, String)>,
+}
+
+impl CwdCache {
+    pub fn load(path: PathBuf) -> CwdCache {
+        if fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true) {
+            let old = path.with_file_name(path.file_name().map(|n| n.to_string_lossy().replace("cwd4", "cwd3")).unwrap_or_default());
+            if old != path && old.is_file() {
+                let mut s = String::new();
+                for l in read_lines(&old) {
+                    if let Some((a, b)) = l.split_once('\t') {
+                        s.push_str(&format!("{}\t0\t{}{}", a, b, NL));
+                    }
+                }
+                if let Some(d) = path.parent() {
+                    let _ = fs::create_dir_all(d);
+                }
+                let _ = fs::write(&path, s);
+            }
+        }
+        let mut map = HashMap::new();
+        for l in read_lines(&path) {
+            let mut it = l.splitn(3, '\t');
+            if let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) {
+                map.insert(a.to_string(), (b.parse().unwrap_or(0), c.to_string()));
+            }
+        }
+        CwdCache { path, map }
+    }
+
+    fn is_home(ctx: &Ctx, c: &str) -> bool {
+        #[cfg(windows)]
+        {
+            crate::ctx::same_path(c.trim_end_matches('\\'), &ctx.home_s())
+        }
+        #[cfg(not(windows))]
+        {
+            c.trim_end_matches('/') == ctx.home_s()
+        }
+    }
+
+    /// cwd ของแชท ("-" = ไม่เจอ) — คิดใหม่ถ้ายังไม่มี หรือเป็น -/~ แล้วไฟล์แชทโตจากตอนจำ
+    pub fn get(&mut self, ctx: &Ctx, it: &Item) -> String {
+        let f = p2s(&it.f);
+        let sz = fs::metadata(&it.f).map(|m| m.len()).unwrap_or(0);
+        if let Some((s, c)) = self.map.get(&f) {
+            if (c != "-" && !Self::is_home(ctx, c)) || *s == sz {
+                return c.clone();
+            }
+        }
+        let c = cwd_of(ctx, it).replace(['\t', '\r', '\n'], " ");
+        let c = if c.is_empty() { "-".to_string() } else { c };
+        append(&self.path, &format!("{}\t{}\t{}", f, sz, c));
+        self.map.insert(f, (sz, c.clone()));
+        c
+    }
+}
+
 struct LabelCache {
     path: PathBuf,
     map: HashMap<String, String>,       // "path\tck" → label
@@ -1003,17 +1066,7 @@ pub fn write_rows(ctx: &Ctx, w: &mut dyn Write) -> io::Result<()> {
     }
     let mut lc = LabelCache::load(ctx.label_cache());
     let mut vi = VaultInfo::new(ctx);
-    let cwd_path = ctx.cwd_cache(vi.on);
-    let mut cwd_cache: HashMap<String, String> = HashMap::new();
-    for l in read_lines(&cwd_path) {
-        if let Some((a, b)) = l.split_once('\t') {
-            if cfg!(windows) {
-                cwd_cache.insert(a.to_string(), b.to_string());
-            } else {
-                cwd_cache.entry(a.to_string()).or_insert_with(|| b.to_string());
-            }
-        }
-    }
+    let mut cwdc = CwdCache::load(ctx.cwd_cache(vi.on));
     // codex rename เขียนแค่ session_index.jsonl — ผูก key กับเวลาของ index ด้วย
     let mut idx_ep = String::new();
     for r in &ctx.codex_roots {
@@ -1051,16 +1104,7 @@ pub fn write_rows(ctx: &Ctx, w: &mut dyn Write) -> io::Result<()> {
                 lbl
             }
         };
-        let cw = match cwd_cache.get(&f) {
-            Some(c) => c.clone(),
-            None => {
-                let c = cwd_of(ctx, it).replace(['\t', '\r', '\n'], " ");
-                let c = if c.is_empty() { "-".to_string() } else { c };
-                append(&cwd_path, &format!("{}\t{}", f, c));
-                cwd_cache.insert(f.clone(), c.clone());
-                c
-            }
-        };
+        let cw = cwdc.get(ctx, it);
         let cw = if cw == "-" { String::new() } else { cw };
         let mut cwd_show = if cw.is_empty() { "(แชทนี้ไม่ได้บันทึกโฟลเดอร์ไว้)".to_string() } else { ctx.show_p(&cw) };
         let ic = vi.icon(ctx, it, &cw, &mut cwd_show);

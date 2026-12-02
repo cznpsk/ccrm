@@ -353,6 +353,44 @@ function Get-FirstCwd($item) {
   return ''
 }
 
+# cache โฟลเดอร์หลักของแชท (cwd4): path<TAB>ขนาดไฟล์แชท<TAB>cwd — รูปแบบเดียวกับตัว Rust / bash
+# "-" หรือ ~ = ตอนจำยังไม่เจอโฟลเดอร์อื่น (แชทเริ่มที่ ~ แล้วค่อย cd เข้าโปรเจกต์) ไฟล์แชทโตเมื่อไหร่คิดใหม่ · บรรทัดหลังสุดชนะ
+# cwd3.tsv รุ่นก่อนย้ายมาครั้งแรกด้วยขนาด 0 (แถว -/~ จะถูกคิดใหม่ 1 รอบ)
+function Read-CwdCache([string]$file) {
+  $h = @{}
+  $fi = Get-Item -LiteralPath $file -ErrorAction SilentlyContinue
+  if (-not $fi -or $fi.Length -eq 0) {
+    $old = $file -replace 'cwd4\.tsv$', 'cwd3.tsv'
+    if ($old -ne $file -and (Test-Path -LiteralPath $old)) {
+      try {
+        New-Item -ItemType Directory -Force -Path (Split-Path $file -Parent) -ErrorAction SilentlyContinue | Out-Null
+        $conv = @(foreach ($ln in (Read-FileLines $old)) { $p = $ln -split "`t", 2; if ($p.Count -eq 2) { $p[0] + "`t0`t" + $p[1] } })
+        [System.IO.File]::WriteAllLines($file, [string[]]$conv)
+      } catch {}
+    }
+  }
+  foreach ($ln in (Read-FileLines $file)) {
+    $p = $ln -split "`t", 3
+    if ($p.Count -eq 3) { $h[$p[0]] = [pscustomobject]@{ Size = $p[1]; Cwd = $p[2] } }
+  }
+  return $h
+}
+
+# cwd ของแชท ("-" = ไม่เจอ) — คิดใหม่ถ้ายังไม่มี หรือเป็น -/~ แล้วไฟล์แชทโตจากตอนจำ · บรรทัดใหม่ต่อท้าย $sb
+function Get-CachedCwd($h, $item, $sb) {
+  $sz = 0
+  try { $sz = (New-Object System.IO.FileInfo $item.RefPath).Length } catch {}
+  if ($h.ContainsKey($item.RefPath)) {
+    $e = $h[$item.RefPath]
+    if (($e.Cwd -ne '-' -and $e.Cwd.TrimEnd('\') -ine $HOME) -or $e.Size -eq "$sz") { return $e.Cwd }
+  }
+  $cw = (Get-SessionCwd $item) -replace "[`t`r`n]", ' '
+  if (-not $cw) { $cw = '-' }
+  [void]$sb.AppendLine($item.RefPath + "`t" + $sz + "`t" + $cw)
+  $h[$item.RefPath] = [pscustomobject]@{ Size = "$sz"; Cwd = $cw }
+  return $cw
+}
+
 function Get-SessionRows([bool]$includeAll) {
   $claudeFiles = @()
   foreach ($r in (Get-Roots 'CLAUDE_CONFIG_DIR' '.claude')) {
@@ -441,12 +479,9 @@ function Get-SessionRows([bool]$includeAll) {
     }
   }
   # cwd ใช้ทั้งไอคอนและบรรทัด 📂 บนหัว — cache อยู่ในวอลต์ถ้ามี (path โปรเจกต์ไม่ควรหลุดออกมา)
-  # cwd3 = โฟลเดอร์ที่ใช้บ่อยสุด (cwd.tsv รุ่นก่อนเก็บ cwd แรก) · "-" = หาไม่เจอ ไม่ต้องอ่านไฟล์ใหญ่ซ้ำ
-  $cwdFile = if ($vl) { Join-Path $HOME '.claude\.ccrm\cwd3.tsv' } else { Join-Path $env:LOCALAPPDATA 'ccrm-cwd3.tsv' }
-  foreach ($ln in (Read-FileLines $cwdFile)) {
-    $parts = $ln -split "`t", 2
-    if ($parts.Count -eq 2) { $cwdCache[$parts[0]] = $parts[1] }
-  }
+  # cwd4 = โฟลเดอร์ที่ใช้บ่อยสุด + ขนาดไฟล์แชทตอนจำ (ดู Read-CwdCache) · "-" = หาไม่เจอ
+  $cwdFile = if ($vl) { Join-Path $HOME '.claude\.ccrm\cwd4.tsv' } else { Join-Path $env:LOCALAPPDATA 'ccrm-cwd4.tsv' }
+  $cwdCache = Read-CwdCache $cwdFile
   # junction โปรเจกต์ (ext-links) → ปลายทางในวอลต์ ไว้โชว์ในบรรทัด 📂
   $projTarget = @{}
   if ($vl) {
@@ -483,11 +518,7 @@ function Get-SessionRows([bool]$includeAll) {
       $label = $label -replace "[`t`r`n]", ' '
       [void]$newLines.AppendLine($item.RefPath + "`t" + $ck + "`t" + $label)
     }
-    if ($cwdCache.ContainsKey($item.RefPath)) { $cw = $cwdCache[$item.RefPath] }
-    else {
-      $cw = (Get-SessionCwd $item) -replace "[`t`r`n]", ' '
-      [void]$cwdNew.AppendLine($item.RefPath + "`t" + $(if ($cw) { $cw } else { '-' }))
-    }
+    $cw = Get-CachedCwd $cwdCache $item $cwdNew
     if ($cw -eq '-') { $cw = '' }
     $cwShow = if ($cw) { Show-P $cw } else { '(แชทนี้ไม่ได้บันทึกโฟลเดอร์ไว้)' }
     $ic = ''
@@ -1585,17 +1616,12 @@ function Invoke-LockProjects([string[]]$extra) {
   $gemBase = Join-Path $HOME '.gemini\tmp'
   if (Test-Path $gemBase) { foreach ($f in @(Get-ChildItem -Path (Join-Path $gemBase '*\chats\*.json') -File -ErrorAction SilentlyContinue)) { $items += [pscustomobject]@{ RefPath = $f.FullName; Tag = 'gemini' } } }
   # cwd หลักของแต่ละแชท — cache เดียวกับรายการ ccrm (อยู่ในวอลต์)
-  $cwdFile = Join-Path $HOME '.claude\.ccrm\cwd3.tsv'
-  $cwdCache = @{}
-  foreach ($ln in (Read-FileLines $cwdFile)) { $pp = $ln -split "`t", 2; if ($pp.Count -eq 2) { $cwdCache[$pp[0]] = $pp[1] } }
+  $cwdFile = Join-Path $HOME '.claude\.ccrm\cwd4.tsv'
+  $cwdCache = Read-CwdCache $cwdFile
   $cwdNew = New-Object System.Text.StringBuilder
   $count = @{}; $order = New-Object System.Collections.ArrayList
   foreach ($it in $items) {
-    if ($cwdCache.ContainsKey($it.RefPath)) { $cw = $cwdCache[$it.RefPath] }
-    else {
-      $cw = (Get-SessionCwd $it) -replace "[`t`r`n]", ' '
-      [void]$cwdNew.AppendLine($it.RefPath + "`t" + $(if ($cw) { $cw } else { '-' }))
-    }
+    $cw = Get-CachedCwd $cwdCache $it $cwdNew
     if (-not $cw -or $cw -eq '-') { continue }
     $cw = $cw.TrimEnd('\')
     $key = $cw.ToLowerInvariant()
@@ -1739,7 +1765,7 @@ if ($PreviewLine) {
   exit 0
 }
 
-$ver = 58
+$ver = 59
 $verCache = Join-Path $env:LOCALAPPDATA 'ccrm-latest'
 # เช็คเวอร์ชันใหม่ทุกครั้งที่เปิด (รอไม่เกิน 3 วิ) — เน็ตหลุดใช้ค่าล่าสุดที่จำไว้
 $latest = $null
