@@ -709,6 +709,11 @@ function Sync-VaultLinks([string]$letter, [bool]$adopt) {
       # ย้ายไว้ ~\.codex-sandbox (rename ในไดรฟ์เดียวกัน ไม่ต้องอ่านไฟล์) แล้ว junction จากในวอลต์กลับไปหา
       $sbMoved = @()
       if ($k -eq '.codex') {
+        # v53: app-server-* = socket/pid ตอนรัน (ไฟล์ .sock copy ไม่ได้ ERROR 1920) — AI ปิดแล้ว ลบทิ้ง codex สร้างใหม่เอง
+        foreach ($as in @(Get-ChildItem -LiteralPath $src -Directory -Force -Filter 'app-server-*' -ErrorAction SilentlyContinue)) {
+          try { Remove-Item -LiteralPath $as.FullName -Recurse -Force -ErrorAction Stop }
+          catch { Write-Host "  ! ลบ ~\.codex\$($as.Name) ไม่ได้ (Codex ยังเปิดอยู่?) — ปิด Codex ทุกหน้าต่างแล้วลองใหม่" }
+        }
         $sbHome = Join-Path $HOME '.codex-sandbox'
         foreach ($sb in @(Get-ChildItem -LiteralPath $src -Directory -Force -Filter '.sandbox*' -ErrorAction SilentlyContinue)) {
           New-Item -ItemType Directory -Force -Path $sbHome | Out-Null
@@ -1626,7 +1631,7 @@ if ($PreviewLine) {
   exit 0
 }
 
-$ver = 52
+$ver = 53
 $verCache = Join-Path $env:LOCALAPPDATA 'ccrm-latest'
 # เช็คเวอร์ชันใหม่ทุกครั้งที่เปิด (รอไม่เกิน 3 วิ) — เน็ตหลุดใช้ค่าล่าสุดที่จำไว้
 $latest = $null
