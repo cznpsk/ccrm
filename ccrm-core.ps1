@@ -571,7 +571,24 @@ $plainBackup = Join-Path $HOME '.ccrm-plain-backup'
 $extVars = [ordered]@{ 'CLAUDE_CONFIG_DIR' = @('.claude', 'ext-claude', 'Claude'); 'CODEX_HOME' = @('.codex', 'ext-codex', 'Codex') }
 # รายการในวอลต์ (path|ชื่อในวอลต์) ไว้ซ่อม junction ตอนได้อักษรไดรฟ์ใหม่
 $extList = 'ext-links.txt'
-$taskName = 'ccrm-sleeplock'
+# task แยกตาม user (v1.60+) — ชื่อเดิม ccrm-sleeplock ใช้ร่วมทั้งเครื่อง admin อีกคนตั้งแล้วทับของคนอื่น
+# ชื่อเดิมยังอ่าน/ลบได้เฉพาะถ้าเป็นของ user นี้ (Principal.UserId) — ของคนอื่นห้ามแตะ
+$legacyTask = 'ccrm-sleeplock'
+$taskName = 'ccrm-sleeplock-' + $env:USERNAME
+$runName = 'ccrm-sleeplock'
+function Test-MyTask($t) {
+  if (-not $t) { return $false }
+  $u = "$($t.Principal.UserId)"
+  $me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+  return ($u -ieq $me.Name -or $u -ieq $me.User.Value -or ($u -split '\\')[-1] -ieq $env:USERNAME)
+}
+function Get-MySleepTask {
+  $t = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
+  if ($t) { return $t }
+  $l = Get-ScheduledTask -TaskPath '\' -TaskName $legacyTask -ErrorAction SilentlyContinue
+  if (Test-MyTask $l) { return $l }
+  return $null
+}
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
 function Get-VcExe([string]$name) {
@@ -980,16 +997,20 @@ function Install-VaultWrappers {
 # ล็อกอัตโนมัติตอน sleep — Task Scheduler ดัก event Kernel-Power 42 (sleep) / 506 (modern standby)
 # task ล็อกตอนเข้าสู่ระบบมีหรือยัง (เครื่องที่ตั้งก่อน v29 มีแค่ตอน sleep)
 function Test-LogonLock {
-  $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+  $t = Get-MySleepTask
   if (-not $t) { return $true }   # ปิดล็อกอัตโนมัติไว้เอง — ไม่ต้องเติม
+  if ($t.TaskName -ne $taskName) { return $false }   # ยังเป็นชื่อเดิมที่ใช้ร่วมทั้งเครื่อง — ตั้งใหม่เป็นชื่อของ user นี้
   if (@($t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' }).Count -gt 0) { return $true }
-  return [bool](Get-ItemProperty -Path $runKey -Name $taskName -ErrorAction SilentlyContinue)
+  return [bool](Get-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue)
 }
 
 # ล็อกตอน sleep + ทุกครั้งที่เข้าสู่ระบบ — Fast Startup ของ Windows ทำให้ Shut down แล้วเปิดใหม่ วอลต์ยัง mount ค้าง
 function Set-SleepTask([bool]$on) {
-  Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-  Remove-ItemProperty -Path $runKey -Name $taskName -ErrorAction SilentlyContinue
+  Unregister-ScheduledTask -TaskPath '\' -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+  if (Test-MyTask (Get-ScheduledTask -TaskPath '\' -TaskName $legacyTask -ErrorAction SilentlyContinue)) {
+    Unregister-ScheduledTask -TaskPath '\' -TaskName $legacyTask -Confirm:$false -ErrorAction SilentlyContinue
+  }
+  Remove-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue
   if (-not $on) { Write-Host 'ปิดล็อกอัตโนมัติแล้ว'; return }
   $core = Join-Path $HOME 'bin\ccrm-core.ps1'
   $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -1020,7 +1041,7 @@ function Set-SleepTask([bool]$on) {
     Write-Host "  ! ตั้งล็อกอัตโนมัติไม่ได้: $($_.Exception.Message)"; return
   }
   # ไม่มีสิทธิ์ตั้ง logon trigger — ใช้ Run key ของผู้ใช้แทน (ไม่ต้อง admin)
-  if (-not $withLogon) { Set-ItemProperty -Path $runKey -Name $taskName -Value "powershell.exe $taskArgs" }
+  if (-not $withLogon) { Set-ItemProperty -Path $runKey -Name $runName -Value "powershell.exe $taskArgs" }
   break
   }
   Write-Host '  ✓ ล็อกอัตโนมัติตอนเครื่อง sleep และทุกครั้งที่เปิดเครื่อง/เข้าสู่ระบบ — AI CLI ที่เปิดค้างจะถูกปิดให้ก่อนล็อก'
@@ -1042,7 +1063,7 @@ function Show-VaultStatus {
       else { Write-Host ("  ⚠ {0,-7} {1}  (นอกวอลต์ — ccrm lock-setup เพื่อย้ายเข้า)" -f $nm, $rd) }
     }
   }
-  if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { Write-Host 'ล็อกอัตโนมัติ (sleep / เปิดเครื่อง): เปิด' } else { Write-Host 'ล็อกอัตโนมัติ: ปิด (ccrm lock-auto on)' }
+  if (Get-MySleepTask) { Write-Host 'ล็อกอัตโนมัติ (sleep / เปิดเครื่อง): เปิด' } else { Write-Host 'ล็อกอัตโนมัติ: ปิด (ccrm lock-auto on)' }
   $pl = Get-ProjListFile
   if ($l -and (Test-Path -LiteralPath $pl)) {
     $pr = @(Read-FileLines $pl | Where-Object { $_ })

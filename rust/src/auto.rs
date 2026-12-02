@@ -301,11 +301,21 @@ mod win {
     // powershell -WindowStyle Hidden ครอบไว้เหมือนเดิม: exe เป็น console app ถ้า task เรียกตรงจะมีหน้าต่างดำโผล่ทุกครั้ง
     const SLEEP_PS: &str = r#"
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
-$taskName = 'ccrm-sleeplock'
+# task แยกตาม user — ชื่อเดิม ccrm-sleeplock ใช้ร่วมทั้งเครื่อง ลบได้เฉพาะถ้าเป็นของ user นี้
+$taskName = 'ccrm-sleeplock-' + $env:USERNAME
+$legacyTask = 'ccrm-sleeplock'
+$runName = 'ccrm-sleeplock'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 function Say([string]$t) { if (-not $quiet) { Write-Host $t } }
-Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-Remove-ItemProperty -Path $runKey -Name $taskName -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskPath '\' -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+$lt = Get-ScheduledTask -TaskPath '\' -TaskName $legacyTask -ErrorAction SilentlyContinue
+if ($lt) {
+  $u = "$($lt.Principal.UserId)"; $me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+  if ($u -ieq $me.Name -or $u -ieq $me.User.Value -or ($u -split '\\')[-1] -ieq $env:USERNAME) {
+    Unregister-ScheduledTask -TaskPath '\' -TaskName $legacyTask -Confirm:$false -ErrorAction SilentlyContinue
+  }
+}
+Remove-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue
 if (-not $on) { Say 'ปิดล็อกอัตโนมัติแล้ว'; return }
 $core = Join-Path $HOME 'bin\ccrm-core.ps1'
 $exe = Join-Path $HOME 'bin\ccrm.exe'
@@ -342,7 +352,7 @@ try {
   Say "  ! ตั้งล็อกอัตโนมัติไม่ได้: $($_.Exception.Message)"; exit 1
 }
 # ไม่มีสิทธิ์ตั้ง logon trigger — ใช้ Run key ของผู้ใช้แทน (ไม่ต้อง admin)
-if (-not $withLogon) { Set-ItemProperty -Path $runKey -Name $taskName -Value "powershell.exe $taskArgs" }
+if (-not $withLogon) { Set-ItemProperty -Path $runKey -Name $runName -Value "powershell.exe $taskArgs" }
 break
 }
 Say '  ✓ ล็อกอัตโนมัติตอนเครื่อง sleep และทุกครั้งที่เปิดเครื่อง/เข้าสู่ระบบ — AI CLI ที่เปิดค้างจะถูกปิดให้ก่อนล็อก'
@@ -375,12 +385,44 @@ Say '  ✓ ล็อกอัตโนมัติตอนเครื่อง
         }
     }
 
-    fn task_xml() -> Option<String> {
-        let o = Command::new("schtasks").args(["/query", "/tn", "ccrm-sleeplock", "/xml"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    fn query_xml(name: &str) -> Option<String> {
+        let o = Command::new("schtasks").args(["/query", "/tn", name, "/xml"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
         if !o.status.success() {
             return None;
         }
         Some(text(&o.stdout))
+    }
+
+    fn user() -> String {
+        std::env::var("USERNAME").unwrap_or_default()
+    }
+
+    /// task ชื่อเดิมเป็นของ user นี้ไหม — ดูทุก <UserId> (Principal/LogonTrigger) ตัดโดเมนแล้วเทียบชื่อ
+    fn owned(xml: &str) -> bool {
+        let me = user().to_lowercase();
+        if me.is_empty() {
+            return false;
+        }
+        let x = xml.to_lowercase();
+        let mut rest = x.as_str();
+        while let Some(i) = rest.find("<userid>") {
+            let r = &rest[i + 8..];
+            let Some(j) = r.find("</userid>") else { break };
+            let id = r[..j].trim();
+            if id.rsplit('\\').next().unwrap_or(id) == me {
+                return true;
+            }
+            rest = &r[j..];
+        }
+        false
+    }
+
+    /// (xml, ชื่อใหม่แล้วหรือยัง) — ชื่อ ccrm-sleeplock-<user> ก่อน, ไม่มีค่อยดูชื่อเดิมที่เป็นของ user นี้
+    fn task_xml() -> Option<(String, bool)> {
+        if let Some(x) = query_xml(&format!("\\ccrm-sleeplock-{}", user())) {
+            return Some((x, true));
+        }
+        query_xml("\\ccrm-sleeplock").filter(|x| owned(x)).map(|x| (x, false))
     }
 
     pub fn task_exists() -> bool {
@@ -403,12 +445,12 @@ Say '  ✓ ล็อกอัตโนมัติตอนเครื่อง
     /// ตอนเปิด ccrm (Test-LogonLock): ไม่มี task = ผู้ใช้ปิดเอง ไม่ต้องเติม
     /// มี task แต่ไม่มี logon trigger/Run key (ตั้งก่อน v29) หรือยังเรียกสคริปต์อยู่ → ตั้งใหม่ให้เรียก ccrm.exe
     pub fn startup(_ctx: &Ctx) {
-        let Some(x) = task_xml() else { return };
+        let Some((x, named)) = task_xml() else { return };
         let x = x.to_lowercase();
         let rk = run_key().map(|s| s.to_lowercase());
         let logon = x.contains("logontrigger") || rk.is_some();
         let exe_form = x.contains("ccrm.exe") && rk.as_deref().map(|r| r.contains("ccrm.exe")).unwrap_or(true);
-        if !logon || !exe_form {
+        if !logon || !exe_form || !named {
             // ตั้งก่อน v29 = บอกผู้ใช้เหมือนสคริปต์ · แค่ย้ายจากสคริปต์มา exe = เงียบ
             set_sleep_task(true, true, logon);
         }

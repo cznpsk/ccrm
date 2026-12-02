@@ -1145,7 +1145,7 @@ if ($repair) { try { [System.IO.File]::WriteAllText($marker, '1') } catch {} }
                 }
             }
         }
-        let task = Command::new("schtasks").args(["/query", "/tn", "ccrm-sleeplock"]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+        let task = crate::auto::task_exists();
         if task {
             println!("ล็อกอัตโนมัติ (sleep / เปิดเครื่อง): เปิด");
         } else {

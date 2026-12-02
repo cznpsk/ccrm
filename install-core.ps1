@@ -85,9 +85,14 @@ if ($exeUrl) {
 if (-not $exeOk) {
   Move-ExeAway
 }
-if ($channel -ne 'beta') {
-  # task ล็อกอัตโนมัติที่ตัว beta ตั้งไว้เรียก ccrm.exe — ตั้งใหม่ในแบบสคริปต์ (สคริปต์ดูแล lock-auto ในตัวปกติ)
-  $t = Get-ScheduledTask -TaskName 'ccrm-sleeplock' -ErrorAction SilentlyContinue
+if (-not $exeOk) {
+  # ไม่มี ccrm.exe แล้ว (update script / โหลด exe ไม่ได้) แต่ task ยังเรียก ccrm.exe — ตั้งใหม่ในแบบสคริปต์
+  # task แยกตาม user (ccrm-sleeplock-<user>) · ชื่อเดิมดูเฉพาะที่เป็นของ user นี้ — ของ user อื่นห้ามแตะ
+  $t = Get-ScheduledTask -TaskPath '\' -TaskName ('ccrm-sleeplock-' + $env:USERNAME) -ErrorAction SilentlyContinue
+  if (-not $t) {
+    $t = Get-ScheduledTask -TaskPath '\' -TaskName 'ccrm-sleeplock' -ErrorAction SilentlyContinue
+    if ($t -and (("$($t.Principal.UserId)" -split '\\')[-1] -ine $env:USERNAME)) { $t = $null }
+  }
   $rk = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'ccrm-sleeplock' -ErrorAction SilentlyContinue).'ccrm-sleeplock'
   $ta = if ($t) { (@($t.Actions | ForEach-Object { $_.Arguments }) -join ' ') } else { '' }
   if ($ta -like '*ccrm.exe*' -or $rk -like '*ccrm.exe*') {
