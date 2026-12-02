@@ -807,9 +807,13 @@ if ($repair) { try { [System.IO.File]::WriteAllText($marker, '1') } catch {} }
 
     /// รันสคริปต์ PowerShell ฝังในตัวผ่าน -EncodedCommand (ไม่ต้องหนีอักขระ ไม่ต้องเขียนไฟล์) — คืน exit code
     pub fn run_ps(script: &str, quiet: bool) -> i32 {
+        // ปิด progress — ไม่งั้นตอน stdout/stderr ไม่ใช่ console (ssh, pipe) PowerShell พ่น #< CLIXML ออกมา
+        let script = format!("$ProgressPreference = 'SilentlyContinue'\n{}", script);
         let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &b64(&utf16)]);
+        // สคริปต์พวกนี้ไม่อ่าน input — ห้ามรับ stdin ต่อจาก ccrm (stdin ที่เป็น pipe ทำ powershell ค้างรอ EOF)
+        c.stdin(Stdio::null());
         if quiet {
             c.stdout(Stdio::null()).stderr(Stdio::null());
         }
@@ -825,6 +829,9 @@ if ($repair) { try { [System.IO.File]::WriteAllText($marker, '1') } catch {} }
         sync_links_adopt(ctx, l, protect, false);
     }
 
+    /// lock-setup ปลดล็อกวอลต์เดิมก่อนย้ายข้อมูลเข้า — ระหว่างนั้นไม่ต้องเตือน "สั่ง lock-setup" (กำลังรันอยู่)
+    pub(crate) static IN_SETUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     /// adopt = ตอน lock-setup: โฟลเดอร์จริงนอกวอลต์ย้ายเข้าไป (setup::win::adopt_dir) แทนการเตือน
     pub(crate) fn sync_links_adopt(ctx: &Ctx, l: char, protect: bool, adopt: bool) {
         for (k, inner) in LINKS {
@@ -835,7 +842,7 @@ if ($repair) { try { [System.IO.File]::WriteAllText($marker, '1') } catch {} }
             }
             if fs::symlink_metadata(&src).is_ok() && !is_junction(&src) {
                 // เป็นโฟลเดอร์จริงนอกวอลต์ (ย้ายไม่ครบตอน setup หรือ AI สร้างใหม่ตอนล็อกอยู่) — แชทในนั้นไม่ได้เข้ารหัส
-                if fs::read_dir(&src).map(|mut r| r.next().is_some()).unwrap_or(false) {
+                if !IN_SETUP.load(std::sync::atomic::Ordering::Relaxed) && fs::read_dir(&src).map(|mut r| r.next().is_some()).unwrap_or(false) {
                     println!("  ⚠ ~\\{} ยังอยู่นอกวอลต์ (แชทในนั้นไม่ได้เข้ารหัส ไม่มีไอคอนล็อก) — สั่ง ccrm lock-setup เพื่อย้ายเข้า", k);
                 }
                 continue;

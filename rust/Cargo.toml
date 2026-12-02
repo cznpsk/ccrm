@@ -1,6 +1,6 @@
 [package]
 name = "ccrm"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "ccrm — session manager for Claude/Codex/Kimi/Gemini (Rust beta)"
 

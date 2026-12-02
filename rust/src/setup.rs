@@ -1090,7 +1090,10 @@ if (Install-VeraCrypt) { exit 0 } else { exit 1 }
         let letter = if ctx.vault_configured() {
             println!("เจอวอลต์เดิมในเครื่องแล้ว — ใช้ต่อ (ไม่สร้างใหม่ ข้อมูลในวอลต์ไม่ถูกแตะ)");
             show_pending(ctx, "ข้อมูลที่ยังอยู่นอกวอลต์ จะย้ายเข้าไปให้:");
-            if crate::vault::unlock(ctx) != 0 {
+            crate::vault::win::IN_SETUP.store(true, std::sync::atomic::Ordering::Relaxed);
+            let rc = crate::vault::unlock(ctx);
+            crate::vault::win::IN_SETUP.store(false, std::sync::atomic::Ordering::Relaxed);
+            if rc != 0 {
                 return;
             }
             let Some(l) = ctx.vault_letter() else { return };
