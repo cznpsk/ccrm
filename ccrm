@@ -10,11 +10,15 @@
 #   ไม่มี resume-by-id ตรงๆ เลยใช้ --session-file แทน (ต้อง cd เข้า project เดิมก่อนเสมอ)
 set -uo pipefail
 
-ver=55
+ver=56
 raw="https://github.com/cznpsk/ccrm/releases/latest/download"
 
 if [[ "${1:-}" == "update" ]]; then
   # ดึงจาก release asset — raw.githubusercontent แคชค้าง 5 นาทีแม้ใส่ ?ts
+  # ccrm update beta = ลงตัว Rust beta (สคริปต์นี้ย้ายไปเป็น ccrm-legacy) · ccrm update = กลับเป็นสคริปต์
+  if [[ "${2:-}" == beta ]]; then
+    exec bash -c "curl -fsSL '$raw/install.sh?ts=$(date +%s)' | bash -s beta"
+  fi
   exec bash -c "curl -fsSL '$raw/install.sh?ts=$(date +%s)' | bash"
 fi
 

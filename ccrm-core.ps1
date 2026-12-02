@@ -88,6 +88,8 @@ function Get-WebText([string]$u, [int]$timeout = 30) {
 
 # กันกรณี ccrm.cmd เวอร์ชันเก่าส่ง "update" ทะลุมาเป็น positional arg
 if ($Line -eq 'update') {
+  # ccrm update beta = ลงตัว Rust beta (ccrm.exe) · ccrm update = กลับเป็นสคริปต์ (install-core.ps1 อ่าน CCRM_CHANNEL)
+  if ($Sel -eq 'beta') { $env:CCRM_CHANNEL = 'beta' } else { Remove-Item Env:CCRM_CHANNEL -ErrorAction SilentlyContinue }
   $u = 'https://github.com/cznpsk/ccrm/releases/latest/download/install.ps1?ts=' + [DateTimeOffset]::Now.ToUnixTimeSeconds()
   Invoke-Expression (Get-WebText $u)
   exit 0
@@ -1737,7 +1739,7 @@ if ($PreviewLine) {
   exit 0
 }
 
-$ver = 55
+$ver = 56
 $verCache = Join-Path $env:LOCALAPPDATA 'ccrm-latest'
 # เช็คเวอร์ชันใหม่ทุกครั้งที่เปิด (รอไม่เกิน 3 วิ) — เน็ตหลุดใช้ค่าล่าสุดที่จำไว้
 $latest = $null

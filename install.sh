@@ -25,14 +25,51 @@ install_dep() {
 install_dep fzf fzf
 install_dep jq jq
 
-mkdir -p "$HOME/.local/bin"
+# beta = ตัว Rust (ccrm) + สคริปต์นี้เป็น ccrm-legacy ข้างกัน ให้ตัว Rust ส่งงานที่ยังไม่พอร์ตมาให้
+channel="${1:-${CCRM_CHANNEL:-}}"
+bin="$HOME/.local/bin"
+mkdir -p "$bin"
+script_dest="$bin/ccrm"
+[[ "$channel" == beta ]] && script_dest="$bin/ccrm-legacy"
+# เขียนไฟล์ชั่วคราวแล้ว mv — ไม่เขียนทับไฟล์ที่กำลังรันอยู่
+tmp="$script_dest.new.$$"
 if [[ -n "$script_dir" && -f "$script_dir/ccrm" ]]; then
-  cp "$script_dir/ccrm" "$HOME/.local/bin/ccrm"
+  cp "$script_dir/ccrm" "$tmp"
 else
-  curl -fsSL "$raw/ccrm?ts=$(date +%s)" -o "$HOME/.local/bin/ccrm"
+  curl -fsSL "$raw/ccrm?ts=$(date +%s)" -o "$tmp"
 fi
-chmod +x "$HOME/.local/bin/ccrm"
-echo "ติดตั้ง ccrm ไปที่ ~/.local/bin/ccrm แล้ว"
+chmod +x "$tmp"
+mv -f "$tmp" "$script_dest"
+
+if [[ "$channel" == beta ]]; then
+  case "$os/$(uname -m)" in
+    Darwin/arm64) target=aarch64-apple-darwin ;;
+    Darwin/x86_64) target=x86_64-apple-darwin ;;
+    *) echo "ยังไม่มี ccrm beta สำหรับ $os/$(uname -m) — ใช้ ccrm update (สคริปต์) ไปก่อน"; rm -f "$bin/ccrm-legacy"; exit 1 ;;
+  esac
+  # prerelease beta-* ล่าสุด (API สาธารณะ ไม่ต้อง login)
+  tag=$(curl -fsSL "https://api.github.com/repos/cznpsk/ccrm/releases?per_page=30" \
+    | jq -r '[.[] | select(.tag_name | startswith("beta-"))][0].tag_name // empty')
+  if [[ -z "$tag" ]]; then
+    echo "หา release beta ไม่เจอ — ยังใช้สคริปต์เดิมต่อ"
+    mv -f "$bin/ccrm-legacy" "$bin/ccrm"
+    exit 1
+  fi
+  tmp="$bin/ccrm.new.$$"
+  curl -fsSL "https://github.com/cznpsk/ccrm/releases/download/$tag/ccrm-$target" -o "$tmp"
+  chmod +x "$tmp"
+  if ! "$tmp" --version >/dev/null 2>&1; then
+    rm -f "$tmp"
+    echo "ตัว beta ที่โหลดมารันไม่ได้ — ยังใช้สคริปต์เดิมต่อ"
+    mv -f "$bin/ccrm-legacy" "$bin/ccrm"
+    exit 1
+  fi
+  mv -f "$tmp" "$bin/ccrm"
+  echo "ติดตั้ง ccrm beta ($tag, $target) ไปที่ ~/.local/bin/ccrm แล้ว — กลับเป็นสคริปต์: ccrm update"
+else
+  rm -f "$bin/ccrm-legacy"
+  echo "ติดตั้ง ccrm ไปที่ ~/.local/bin/ccrm แล้ว"
+fi
 
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
@@ -57,4 +94,4 @@ if [[ "$os" == "Darwin" && ! -d "$HOME/Library/Application Support/.ws.sparsebun
 fi
 
 echo ""
-echo "ติดตั้งเสร็จ v$(grep -m1 '^ver=' "$HOME/.local/bin/ccrm" | cut -d= -f2) — พิมพ์ ccrm เพื่อใช้งาน"
+echo "ติดตั้งเสร็จ v$(grep -m1 '^ver=' "$script_dest" | cut -d= -f2)${tag:+ + $tag} — พิมพ์ ccrm เพื่อใช้งาน"

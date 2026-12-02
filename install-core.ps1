@@ -30,6 +30,39 @@ foreach ($f in 'ccrm-core.ps1', 'ccrm.cmd') {
 }
 Write-Host "ติดตั้ง ccrm ไปที่ $binDir แล้ว"
 
+# ccrm.exe (ตัว Rust beta) มาก่อน ccrm.cmd ตาม PATHEXT — beta = วาง exe, ปกติ = เอา exe ออก
+# exe ที่กำลังรันลบ/เขียนทับไม่ได้แต่เปลี่ยนชื่อได้ — ย้ายเป็น .old ไว้ แล้วลบรอบหน้า
+$exe = Join-Path $binDir 'ccrm.exe'
+Get-ChildItem -LiteralPath $binDir -Filter 'ccrm.exe.old*' -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+function Move-ExeAway {
+  if (Test-Path -LiteralPath $exe) {
+    $old = $exe + '.old'
+    if (Test-Path -LiteralPath $old) { $old = $exe + '.old' + [DateTime]::Now.Ticks }
+    Move-Item -LiteralPath $exe -Destination $old -Force
+  }
+}
+$betaTag = $null
+if ($env:CCRM_CHANNEL -eq 'beta') {
+  $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+  $target = if ($arch -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+  try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $rels = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/cznpsk/ccrm/releases?per_page=30' -Headers @{ 'User-Agent' = 'ccrm-installer' }
+    $betaTag = @($rels | Where-Object { $_.tag_name -like 'beta-*' } | Select-Object -First 1).tag_name
+  } catch { $betaTag = $null }
+  if (-not $betaTag) {
+    Write-Host 'หา release beta ไม่เจอ — ยังใช้สคริปต์เดิมต่อ'
+  } else {
+    $new = $exe + '.new'
+    Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/cznpsk/ccrm/releases/download/$betaTag/ccrm-$target.exe" -OutFile $new
+    Move-ExeAway
+    Move-Item -LiteralPath $new -Destination $exe -Force
+    Write-Host "ติดตั้ง ccrm beta ($betaTag, $target) แล้ว — กลับเป็นสคริปต์: ccrm update"
+  }
+} else {
+  Move-ExeAway
+}
+
 try {
   $policy = Get-ExecutionPolicy -Scope CurrentUser
   if ($policy -eq 'Restricted' -or $policy -eq 'AllSigned' -or $policy -eq 'Undefined') {
@@ -60,4 +93,5 @@ if (-not (Test-Path (Join-Path $env:LOCALAPPDATA 'ccrm\vault.hc'))) {
 $verLine = Select-String -LiteralPath (Join-Path $binDir 'ccrm-core.ps1') -Pattern '^\$ver = (\d+)' | Select-Object -First 1
 $installedVer = if ($verLine) { $verLine.Matches[0].Groups[1].Value } else { '?' }
 Write-Host ''
-Write-Host "ติดตั้งเสร็จ v$installedVer — เปิด terminal ใหม่แล้วพิมพ์ ccrm"
+$betaNote = if ($betaTag -and (Test-Path -LiteralPath $exe)) { " + $betaTag" } else { '' }
+Write-Host "ติดตั้งเสร็จ v$installedVer$betaNote — เปิด terminal ใหม่แล้วพิมพ์ ccrm"

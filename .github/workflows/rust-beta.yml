@@ -1,0 +1,53 @@
+# ccrm Rust beta — push tag beta-* แล้ว build 4 ตัว (mac arm/intel, Windows x64/arm) ขึ้น prerelease ชื่อเดียวกับ tag
+# prerelease + --latest=false: ไม่กลายเป็น releases/latest (สคริปต์ปกติยังโหลดจาก latest เหมือนเดิม)
+name: rust-beta
+on:
+  push:
+    tags: ['beta-*']
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest, ext: '' }
+          - { target: x86_64-apple-darwin, os: macos-latest, ext: '' }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, ext: '.exe' }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest, ext: '.exe' }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain
+        run: rustup target add ${{ matrix.target }}
+      - name: build
+        working-directory: rust
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: rename
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "rust/target/${{ matrix.target }}/release/ccrm${{ matrix.ext }}" "dist/ccrm-${{ matrix.target }}${{ matrix.ext }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ccrm-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "${GITHUB_REF_NAME#beta-}" > dist/BETA_VERSION
+          ls -la dist
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --prerelease --latest=false --title "$GITHUB_REF_NAME (Rust beta)" \
+            --notes "ccrm ตัว Rust (beta) — ติดตั้ง: ccrm update beta · กลับเป็นสคริปต์: ccrm update"
