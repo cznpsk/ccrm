@@ -1,7 +1,7 @@
 // ccrm (Rust beta) — phase 1: รายการแชท + fzf + resume · phase 2: lock / unlock / lock-status
 // phase 3: lock-auto / lid-watch / update + เช็คตอนเปิด (อัปเดต, ตัวเฝ้าพับจอ/task, ACL วอลต์)
-// งานที่ยังไม่พอร์ต (ตั้งค่าวอลต์/ย้ายโปรเจกต์) ส่งต่อให้สคริปต์เดิมที่ติดตั้งข้างกัน
-//   mac: ccrm-legacy (bash) · Windows: ccrm-core.ps1
+// phase 5 + 0.6.0: ทุกคำสั่งเป็น Rust แล้ว (รวม Windows lock-setup / lock-reset) — สคริปต์เดิมข้างกัน
+// ใช้แค่เป็นทางสำรอง (พารามิเตอร์ภายในของ ccrm-core.ps1 · ccrm update script)
 mod auto;
 mod ctx;
 mod list;
@@ -102,11 +102,18 @@ fn main() {
             };
             std::process::exit(update::run(&ctx, ch));
         }
-        Some(_) => delegate(&ctx, &args),
+        // พารามิเตอร์ภายในของ ccrm-core.ps1 (fzf ของสคริปต์เรียกตัวเอง) — ส่งต่อให้สคริปต์ (ทางสำรองเท่านั้น)
+        Some(a) if is_script_flag(a) => delegate(&ctx, &args),
+        // คำอื่น (เช่น ccrm claude) — สคริปต์ทั้งสองไม่ได้ใช้ ตกไปที่หน้ารายการปกติ เหมือนเดิม
+        Some(_) => ui(&ctx),
     }
 }
 
 // ---------------- ส่งต่อให้สคริปต์เดิม ----------------
+fn is_script_flag(a: &str) -> bool {
+    cfg!(windows) && ["-listonly", "-previewline", "-tabtransform", "-deletepath", "-projectmove"].contains(&a.to_ascii_lowercase().as_str())
+}
+
 pub(crate) fn legacy_cmd(ctx: &Ctx) -> Command {
     let l = ctx.legacy();
     if !l.is_file() {

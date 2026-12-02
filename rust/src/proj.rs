@@ -877,7 +877,7 @@ pub(crate) mod mac {
 
 // =====================================================================
 #[cfg(windows)]
-mod win {
+pub(crate) mod win {
     use super::{item_of, pick_numbers, ts};
     use crate::ctx::{p2s, starts_with_ci, Ctx};
     use crate::list::{self, fmt_size};

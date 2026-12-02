@@ -822,9 +822,17 @@ if ($repair) { try { [System.IO.File]::WriteAllText($marker, '1') } catch {} }
 
     // ---------------- Sync-VaultLinks (ไม่ adopt) ----------------
     pub(crate) fn sync_links(ctx: &Ctx, l: char, protect: bool) {
+        sync_links_adopt(ctx, l, protect, false);
+    }
+
+    /// adopt = ตอน lock-setup: โฟลเดอร์จริงนอกวอลต์ย้ายเข้าไป (setup::win::adopt_dir) แทนการเตือน
+    pub(crate) fn sync_links_adopt(ctx: &Ctx, l: char, protect: bool, adopt: bool) {
         for (k, inner) in LINKS {
             let src = ctx.home.join(k);
             let dst = format!("{}:\\{}", l, inner);
+            if fs::symlink_metadata(&src).is_ok() && !is_junction(&src) && adopt && !crate::setup::adopt_dir(ctx, l, k, &src, &dst) {
+                continue;
+            }
             if fs::symlink_metadata(&src).is_ok() && !is_junction(&src) {
                 // เป็นโฟลเดอร์จริงนอกวอลต์ (ย้ายไม่ครบตอน setup หรือ AI สร้างใหม่ตอนล็อกอยู่) — แชทในนั้นไม่ได้เข้ารหัส
                 if fs::read_dir(&src).map(|mut r| r.next().is_some()).unwrap_or(false) {
@@ -846,7 +854,7 @@ if ($repair) { try { [System.IO.File]::WriteAllText($marker, '1') } catch {} }
         // .claude.json ข้างนอก (CLI รุ่นก่อนตั้ง CLAUDE_CONFIG_DIR เขียนไว้) — เก็บเข้าวอลต์
         let cj = ctx.home.join(".claude.json");
         let cj_in = PathBuf::from(format!("{}:\\claude\\.claude.json", l));
-        if cj.exists() && !cj_in.exists() && fs::copy(&cj, &cj_in).is_ok() {
+        if cj.exists() && (adopt || !cj_in.exists()) && fs::copy(&cj, &cj_in).is_ok() {
             let bk = ctx.home.join(".ccrm-plain-backup");
             let _ = fs::create_dir_all(&bk);
             let _ = fs::rename(&cj, bk.join(format!(".claude.json.{}", chrono::Local::now().format("%Y%m%d-%H%M%S"))));
