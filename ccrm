@@ -2,6 +2,7 @@
 # ccrm — จัดการ sessions ของ Claude Code + Codex + Kimi + Gemini แบบ interactive (fzf)
 # รองรับ macOS (bash/zsh) และ Linux/WSL
 # ใช้: ccrm → Claude ทุก project + Codex/Kimi/Gemini ทั้งหมด
+#     ccrm lock-projects [path...] → เลือกโฟลเดอร์โปรเจกต์หลายอัน (ติ๊ก) ย้ายเข้าวอลต์ทีเดียว
 # คีย์: Enter=resume session ที่เลือก
 #       Tab=เลือกจะลบ, กด Tab อีกครั้งบนบรรทัดเดิม=ยืนยันลบ
 #       Esc=ยกเลิก
@@ -9,7 +10,7 @@
 #   ไม่มี resume-by-id ตรงๆ เลยใช้ --session-file แทน (ต้อง cd เข้า project เดิมก่อนเสมอ)
 set -uo pipefail
 
-ver=54
+ver=55
 raw="https://github.com/cznpsk/ccrm/releases/latest/download"
 
 if [[ "${1:-}" == "update" ]]; then
@@ -662,6 +663,7 @@ _vault_setup() {
   echo ""
   echo "เสร็จแล้ว 🔓 ตอนนี้ปลดล็อกอยู่"
   echo "  ล็อก: claude-lock (หรือ ccrm lock, Ctrl-L ใน ccrm) · ปลดล็อก: claude-unlock หรือแค่เปิด ccrm"
+  echo "  โฟลเดอร์โปรเจกต์ไม่ได้ย้ายอัตโนมัติ — สั่ง ccrm lock-projects เพื่อติ๊กเลือกย้ายเข้าวอลต์ทีเดียวหลายอัน"
   [[ -d "$HOME/.ccrm-plain-backup" ]] && echo "  ⚠ ข้อมูลเดิมแบบไม่เข้ารหัสยังอยู่ที่ ~/.ccrm-plain-backup — ลองใช้งานให้แน่ใจแล้วสั่ง ccrm lock-cleanup"
   return 0
 }
@@ -1186,7 +1188,100 @@ _project_out() {
   _say "${_c_g}✓ ย้ายคืนแล้ว — ${p/#$HOME/~} ($n ไฟล์)"
 }
 
+
+# ---------- ccrm lock-projects: ติ๊กเลือกโฟลเดอร์โปรเจกต์ (ที่แชทใช้ + ที่สั่งเพิ่ม) ย้ายเข้าวอลต์ทีเดียว ----------
+_lp_say() { printf '%s\n' "$*" > /dev/tty; }
+_lock_projects() {
+  if [[ -n "${CLAUDECODE:-}" ]]; then echo "รันจาก terminal ปกติ — ห้ามรันจากใน Claude Code"; return 1; fi
+  vault_configured || { echo "ยังไม่ได้ตั้งค่าล็อก — พิมพ์ ccrm lock-setup ก่อน"; return 1; }
+  vault_mounted || { echo "วอลต์ล็อกอยู่ — สั่ง ccrm unlock ก่อน"; return 1; }
+  local cwd_cache="$vault_mp/.ccrm/cwd3.tsv" files tag f cw a d st cands="" rows="" kb n c i=0 tot=0 vfree
+  mkdir -p "$vault_mp/.ccrm"; touch "$cwd_cache"
+  echo "กำลังหาโฟลเดอร์ที่แชททุกตัวใช้ทำงาน ..."
+  files=$(
+    for r in "${claude_roots[@]}"; do find "$r/projects" -mindepth 2 -maxdepth 2 -name '*.jsonl' -type f 2>/dev/null | sed 's/^/claude\t/'; done
+    for r in "${codex_roots[@]}"; do find "$r/sessions" "$r/archived_sessions" -name '*.jsonl' -type f 2>/dev/null | sed 's/^/codex\t/'; done
+    find "$HOME/.kimi-code/sessions" -mindepth 3 -maxdepth 3 -name 'state.json' -type f 2>/dev/null | sed 's/^/kimi\t/'
+    find "$HOME/.gemini/tmp" -mindepth 2 -path '*/chats/*' -name '*.json' -type f 2>/dev/null | sed 's/^/gemini\t/'
+  )
+  # โฟลเดอร์หลักของแต่ละแชท (cache เดียวกับรายการ ccrm) — "จำนวนแชท<TAB>path"
+  cands=$(while IFS=$'\t' read -r tag f; do
+      [[ -n "$f" ]] || continue
+      cw=$(grep -F "$f"$'\t' "$cwd_cache" | head -1 | cut -f2-)
+      if [[ -z "$cw" ]]; then
+        cw=$(_cwd_of "$f" "$tag" | tr '\t\n' '  ')
+        printf '%s\t%s\n' "$f" "${cw:--}" >> "$cwd_cache"
+      fi
+      [[ -n "$cw" && "$cw" != "-" ]] && printf '%s\n' "${cw%/}"
+    done <<< "$files" | sort | uniq -c | awk '{c=$1; sub(/^ *[0-9]+ /,""); print c "\t" $0}')
+  # path ที่สั่งเพิ่มเอง — นับเป็น 0 แชท
+  for a in "$@"; do
+    [[ "$a" == "~/"* ]] && a="$HOME/${a#\~/}"
+    [[ "$a" == /* ]] || a="$PWD/$a"
+    a="${a%/}"
+    [[ -d "$a" ]] || { echo "  ! ไม่มีโฟลเดอร์ $a — ข้าม"; continue; }
+    printf '%s\n' "$cands" | cut -f2- | grep -qxF "$a" || cands="$cands"$'\n'"0"$'\t'"$a"
+  done
+  echo "กำลังตรวจขนาดแต่ละโฟลเดอร์ ..."
+  while IFS=$'\t' read -r c d; do
+    [[ -n "$d" ]] || continue
+    st=$(_proj_state "$d")
+    [[ "$st" == ok ]] || continue
+    [[ -L "$d" ]] && continue
+    kb=$(du -sk "$d" 2>/dev/null | cut -f1); n=$(_tree_sig "$d"); n="${n%% *}"
+    rows="$rows$d"$'\t'"$kb"$'\t'"$(printf '%7s  %7s ไฟล์  %3s แชท   %s' "$(du -sh "$d" 2>/dev/null | cut -f1)" "$n" "$c" "${d/#$HOME/~}")"$'\n'
+  done <<< "$cands"
+  if [[ -z "$rows" ]]; then
+    echo "ไม่มีโฟลเดอร์ที่ย้ายเข้าวอลต์ได้ (อยู่ในวอลต์แล้ว / เป็นโฟลเดอร์ระบบ / ไม่มีแล้ว)"
+    echo "เพิ่มโฟลเดอร์เอง: ccrm lock-projects ~/path/โปรเจกต์"
+    return 0
+  fi
+  local picked
+  picked=$(printf '%s' "$rows" | fzf --multi --delimiter=$'\t' --with-nth=3 --reverse --no-info \
+    --header=$'📁 เลือกโฟลเดอร์ที่จะย้ายเข้าวอลต์ (เข้ารหัส)\nTab=ติ๊ก/เอาออก  Ctrl-A=เลือกทั้งหมด  Ctrl-D=ไม่เลือกเลย  Enter=ตกลง  Esc=ยกเลิก\n   ขนาด     ไฟล์      แชท   โฟลเดอร์' \
+    --bind 'ctrl-a:select-all,ctrl-d:deselect-all' --prompt='ค้นหา> ')
+  [[ -n "$picked" ]] || { echo "ยกเลิก — ไม่ได้แตะอะไร"; return 1; }
+  local list=() k
+  while IFS=$'\t' read -r d kb _; do [[ -n "$d" ]] && { list+=("$d"); tot=$((tot + kb)); }; done <<< "$picked"
+  vfree=$(df -k "$vault_mp" | awk 'NR==2 {print $4}')
+  echo ""
+  echo "จะย้าย ${#list[@]} โฟลเดอร์เข้าวอลต์ (เข้ารหัส):"
+  for d in "${list[@]}"; do echo "  • ${d/#$HOME/~}"; done
+  echo "  รวม $((tot / 1024)) MB · วอลต์ว่าง $((vfree / 1024)) MB"
+  if (( tot + 524288 > vfree )); then
+    echo "⛔ ที่ว่างในวอลต์ไม่พอ (ต้องเหลือเผื่อ 512 MB) — ไม่ได้แตะอะไร"
+    echo "   เลือกน้อยลง หรือขยายวอลต์: ล็อกก่อนแล้ว hdiutil resize -size <ขนาดใหม่> \"$vault_img\""
+    return 1
+  fi
+  echo "  • ที่เดิมกลายเป็นลิงก์ชี้เข้าวอลต์ — path เดิมใช้ได้เหมือนเดิม · ตอนล็อกเปิดไม่ได้และถูกซ่อน"
+  echo "  • ของเดิมเก็บสำรองไว้ที่ ~/.ccrm-plain-backup (ไม่เข้ารหัส) จนกว่าจะสั่ง ccrm lock-cleanup"
+  echo "  • ย้ายคืนได้ทีละโฟลเดอร์: เปิด ccrm เลือกแชทแล้วกด Ctrl-E"
+  echo "  • ปิดโปรแกรมที่เปิดโฟลเดอร์พวกนี้อยู่ก่อน (VS Code, Finder, AI) ไม่งั้นอันนั้นจะถูกข้าม"
+  printf 'ย้ายเลยไหม? พิมพ์ y แล้วกด Enter (กด Enter เฉยๆ = ยกเลิก): ' > /dev/tty
+  read -r a < /dev/tty
+  [[ "$a" =~ ^[Yy] ]] || { echo "ยกเลิก — ไม่ได้แตะอะไร"; return 1; }
+  local ok_n=0 fail=()
+  for d in "${list[@]}"; do
+    i=$((i + 1))
+    echo ""
+    echo "[$i/${#list[@]}] ${d/#$HOME/~}"
+    # ย้ายตัวแม่ไปแล้ว ตัวลูกจะอยู่ในวอลต์ไปด้วย
+    st=$(_proj_state "$d")
+    if [[ "$st" != ok ]]; then echo "  ย้ายไปพร้อมโฟลเดอร์แม่แล้ว / ไม่ต้องย้าย ($st)"; ok_n=$((ok_n + 1)); continue; fi
+    if _project_in "$d" go; then ok_n=$((ok_n + 1)); else fail+=("$d"); fi
+  done
+  echo ""
+  if (( ${#fail[@]} == 0 )); then
+    echo "✓ เสร็จครบ $ok_n โฟลเดอร์"
+  else
+    echo "⚠ สำเร็จ $ok_n จาก ${#list[@]} — ไม่สำเร็จ (ของเดิมไม่ถูกแตะ ดูเหตุผลข้างบน):"
+    for d in "${fail[@]}"; do echo "  • ${d/#$HOME/~}"; done
+    return 1
+  fi
+}
+
 case "${1:-}" in
+  lock-projects) shift; _lock_projects "$@"; exit $? ;;
   project-move)
     # เรียกจาก Ctrl-E ใน fzf — พอจบ fzf วาดรายการทับทันที ต้องค้างข้อความไว้ให้อ่าน
     _ui_open "📁 Ctrl-E · ย้ายโปรเจกต์"

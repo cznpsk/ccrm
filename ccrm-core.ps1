@@ -1,5 +1,6 @@
 ﻿# ccrm — จัดการ sessions ของ Claude Code + Codex + Kimi + Gemini แบบ interactive (fzf) สำหรับ Windows PowerShell
 # ใช้: ccrm -> Claude ทุก project + Codex/Kimi/Gemini ทั้งหมด
+#     ccrm lock-projects [path...] -> ติ๊กเลือกโฟลเดอร์โปรเจกต์หลายอัน ย้ายเข้าวอลต์ทีเดียว (ใส่ path เพิ่มได้สูงสุด 3)
 # คีย์: Enter=resume, Tab=เลือกจะลบ, กด Tab อีกครั้งบนบรรทัดเดิม=ยืนยันลบ, Esc=ยกเลิก
 # หมายเหตุ gemini: --resume ของตัว CLI เองรับแค่ "latest"/index ผูกกับ project ปัจจุบัน
 #   ไม่มี resume-by-id ตรงๆ เลยใช้ --session-file แทน (ต้อง cd เข้า project เดิมก่อนเสมอ)
@@ -1233,6 +1234,7 @@ function Invoke-VaultSetup {
   Write-Host ''
   Write-Host ('เสร็จแล้ว ' + $icUnlock.Trim() + ' ตอนนี้ปลดล็อกอยู่ (เปิด terminal ใหม่ก่อนใช้ claude ให้ค่า CLAUDE_CONFIG_DIR มีผล)')
   Write-Host '  ล็อก: claude-lock (หรือ ccrm lock, Ctrl-L ใน ccrm) · ปลดล็อก: claude-unlock หรือแค่เปิด ccrm'
+  Write-Host '  โฟลเดอร์โปรเจกต์ไม่ได้ย้ายอัตโนมัติ — สั่ง ccrm lock-projects เพื่อติ๊กเลือกย้ายเข้าวอลต์ทีเดียวหลายอัน'
   if (Test-Path -LiteralPath $plainBackup) { Write-Host '  ⚠ ข้อมูลเดิมแบบไม่เข้ารหัสยังอยู่ที่ ~\.ccrm-plain-backup — ลองใช้งานให้แน่ใจแล้วสั่ง ccrm lock-cleanup' }
 }
 
@@ -1414,7 +1416,7 @@ function Invoke-ProjectIn([string]$cw, [string]$vl, [string]$mode) {
     if (-not (Ask-Yes 'ย้ายเลยไหม? พิมพ์ y แล้วกด Enter (กด Enter เฉยๆ = ยกเลิก): ')) { Say 'ยกเลิก — ไม่ได้แตะอะไร'; return $false }
     if (-not $found -and -not (Ask-Yes 'ยืนยันอีกครั้ง (ไม่เจอไฟล์โปรเจกต์) พิมพ์ y: ')) { Say 'ยกเลิก — ไม่ได้แตะอะไร'; return $false }
   }
-  Say 'คัดลอก ...'
+  Say "กำลังคัดลอก … ($(Format-Size $bytes)B — โฟลเดอร์ใหญ่อาจใช้หลายนาที อย่าปิดหน้าต่าง)"
   & robocopy $p $dst /E /COPY:DAT /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
   if ($LASTEXITCODE -ge 8) { Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue; Say "$cR✗ คัดลอกไม่สำเร็จ — ของเดิมไม่ถูกแตะ"; return $false }
   if ((Get-TreeSig $dst) -ne $sig) { Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue; Say "$cR✗ คัดลอกไม่ครบ — ของเดิมไม่ถูกแตะ"; return $false }
@@ -1561,6 +1563,109 @@ function Invoke-ProjectMove([string]$target, [string]$tagField) {
   }
 }
 
+
+# ccrm lock-projects: ติ๊กเลือกโฟลเดอร์โปรเจกต์ (ที่แชทใช้ + ที่สั่งเพิ่ม) ย้ายเข้าวอลต์ทีเดียว
+function Invoke-LockProjects([string[]]$extra) {
+  if ($env:CLAUDECODE) { Write-Host 'รันจาก terminal ปกติ — ห้ามรันจากใน Claude Code'; return }
+  if (-not (Test-VaultConfigured)) { Write-Host 'ยังไม่ได้ตั้งค่าล็อก — พิมพ์ ccrm lock-setup ก่อน'; return }
+  $vl = Get-VaultLetter
+  if (-not $vl) { Write-Host 'วอลต์ล็อกอยู่ — สั่ง ccrm unlock ก่อน'; return }
+  Write-Host 'กำลังหาโฟลเดอร์ที่แชททุกตัวใช้ทำงาน ...'
+  $items = @()
+  foreach ($r in (Get-Roots 'CLAUDE_CONFIG_DIR' '.claude')) {
+    $b = Join-Path $r 'projects'
+    if (Test-Path -LiteralPath $b) { foreach ($f in @(Get-ChildItem -Path (Join-Path $b '*\*.jsonl') -File -ErrorAction SilentlyContinue)) { $items += [pscustomobject]@{ RefPath = $f.FullName; Tag = 'claude' } } }
+  }
+  $codexDirs = @(foreach ($r in (Get-Roots 'CODEX_HOME' '.codex')) { (Join-Path $r 'sessions'); (Join-Path $r 'archived_sessions') }) | Where-Object { Test-Path -LiteralPath $_ }
+  if ($codexDirs) { foreach ($f in @(Get-ChildItem -Path $codexDirs -Filter *.jsonl -File -Recurse -ErrorAction SilentlyContinue)) { $items += [pscustomobject]@{ RefPath = $f.FullName; Tag = 'codex' } } }
+  $kimiBase = Join-Path $HOME '.kimi-code\sessions'
+  if (Test-Path $kimiBase) { foreach ($f in @(Get-ChildItem -Path (Join-Path $kimiBase '*\*\state.json') -File -ErrorAction SilentlyContinue)) { $items += [pscustomobject]@{ RefPath = $f.FullName; Tag = 'kimi' } } }
+  $gemBase = Join-Path $HOME '.gemini\tmp'
+  if (Test-Path $gemBase) { foreach ($f in @(Get-ChildItem -Path (Join-Path $gemBase '*\chats\*.json') -File -ErrorAction SilentlyContinue)) { $items += [pscustomobject]@{ RefPath = $f.FullName; Tag = 'gemini' } } }
+  # cwd หลักของแต่ละแชท — cache เดียวกับรายการ ccrm (อยู่ในวอลต์)
+  $cwdFile = Join-Path $HOME '.claude\.ccrm\cwd3.tsv'
+  $cwdCache = @{}
+  foreach ($ln in (Read-FileLines $cwdFile)) { $pp = $ln -split "`t", 2; if ($pp.Count -eq 2) { $cwdCache[$pp[0]] = $pp[1] } }
+  $cwdNew = New-Object System.Text.StringBuilder
+  $count = @{}; $order = New-Object System.Collections.ArrayList
+  foreach ($it in $items) {
+    if ($cwdCache.ContainsKey($it.RefPath)) { $cw = $cwdCache[$it.RefPath] }
+    else {
+      $cw = (Get-SessionCwd $it) -replace "[`t`r`n]", ' '
+      [void]$cwdNew.AppendLine($it.RefPath + "`t" + $(if ($cw) { $cw } else { '-' }))
+    }
+    if (-not $cw -or $cw -eq '-') { continue }
+    $cw = $cw.TrimEnd('\')
+    $key = $cw.ToLowerInvariant()
+    if ($count.ContainsKey($key)) { $count[$key].N++ } else { $count[$key] = [pscustomobject]@{ Path = $cw; N = 1 }; [void]$order.Add($key) }
+  }
+  if ($cwdNew.Length -gt 0) { try { New-Item -ItemType Directory -Force -Path (Split-Path $cwdFile -Parent) | Out-Null; [System.IO.File]::AppendAllText($cwdFile, $cwdNew.ToString()) } catch {} }
+  foreach ($a in @($extra | Where-Object { $_ })) {
+    $full = try { [System.IO.Path]::GetFullPath(($a -replace '^~', $HOME)) } catch { $null }
+    if (-not $full -or -not (Test-Path -LiteralPath $full -PathType Container)) { Write-Host "  ! ไม่มีโฟลเดอร์ $a — ข้าม"; continue }
+    $full = $full.TrimEnd('\'); $key = $full.ToLowerInvariant()
+    if (-not $count.ContainsKey($key)) { $count[$key] = [pscustomobject]@{ Path = $full; N = 0 }; [void]$order.Add($key) }
+  }
+  Write-Host 'กำลังตรวจขนาดแต่ละโฟลเดอร์ ...'
+  $cands = @()
+  foreach ($key in $order) {
+    $e = $count[$key]
+    if ((Get-ProjState $e.Path $vl) -ne 'ok') { continue }
+    $sig = Get-TreeSig $e.Path
+    $cands += [pscustomobject]@{ Path = $e.Path; N = $e.N; Files = $sig.Split(' ')[0]; Bytes = [long]$sig.Split(' ')[1] }
+  }
+  if ($cands.Count -eq 0) {
+    Write-Host 'ไม่มีโฟลเดอร์ที่ย้ายเข้าวอลต์ได้ (อยู่ในวอลต์แล้ว / เป็นโฟลเดอร์ระบบ / ไม่มีแล้ว)'
+    Write-Host 'เพิ่มโฟลเดอร์เอง: ccrm lock-projects D:\โปรเจกต์'
+    return
+  }
+  # คีย์ ASCII นำหน้า (fzf คืนภาษาไทยเพี้ยนบางเครื่อง) — ตัดสินจาก key เท่านั้น
+  $rows = for ($i = 0; $i -lt $cands.Count; $i++) {
+    $c = $cands[$i]
+    ('k{0:D4}' -f $i) + "`t" + ('{0,8}  {1,7} ไฟล์  {2,3} แชท   {3}' -f ((Format-Size $c.Bytes) + 'B'), $c.Files, $c.N, (Show-P $c.Path))
+  }
+  $hdr = "เลือกโฟลเดอร์ที่จะย้ายเข้าวอลต์ (เข้ารหัส)`nTab=ติ๊ก/เอาออก  Ctrl-A=เลือกทั้งหมด  Ctrl-D=ไม่เลือกเลย  Enter=ตกลง  Esc=ยกเลิก`n    ขนาด     ไฟล์      แชท   โฟลเดอร์"
+  $out = @($rows | fzf --multi --delimiter "`t" --with-nth 2 --reverse --no-info --header $hdr --bind 'ctrl-a:select-all,ctrl-d:deselect-all' --prompt 'ค้นหา> ')
+  Enable-ConsoleVt
+  $list = @()
+  foreach ($o in $out) { $o = Repair-FzfOut ([string]$o); if ($o -match '^k(\d{4})') { $list += $cands[[int]$matches[1]] } }
+  if ($list.Count -eq 0) { Write-Host 'ยกเลิก — ไม่ได้แตะอะไร'; return }
+  $tot = [long](($list | Measure-Object Bytes -Sum).Sum)
+  $free = (New-Object System.IO.DriveInfo $vl).AvailableFreeSpace
+  Write-Host ''
+  Write-Host "จะย้าย $($list.Count) โฟลเดอร์เข้าวอลต์ (เข้ารหัส):"
+  foreach ($c in $list) { Write-Host "  • $(Show-P $c.Path)  ($(Format-Size $c.Bytes)B)" }
+  Write-Host "  รวม $(Format-Size $tot)B · วอลต์ว่าง $(Format-Size $free)B"
+  if ($tot + 512MB -gt $free) {
+    Write-Host '× ที่ว่างในวอลต์ไม่พอ (ต้องเหลือเผื่อ 512 MB) — ไม่ได้แตะอะไร'
+    Write-Host '  เลือกน้อยลง หรือขยายวอลต์ด้วย VeraCrypt ก่อน'
+    return
+  }
+  Write-Host '  • ที่เดิมกลายเป็น junction ชี้เข้าวอลต์ — path เดิมใช้ได้เหมือนเดิม · ตอนล็อกเปิดไม่ได้และถูกซ่อน'
+  Write-Host '  • ของเดิมเก็บสำรองไว้ (ไม่เข้ารหัส) จนกว่าจะสั่ง ccrm lock-cleanup'
+  Write-Host '  • ย้ายคืนได้ทีละโฟลเดอร์: เปิด ccrm เลือกแชทแล้วกด Ctrl-E'
+  Write-Host '  • ปิดโปรแกรมที่เปิดโฟลเดอร์พวกนี้อยู่ก่อน (VS Code, Explorer, AI) ไม่งั้นอันนั้นจะถูกข้าม'
+  $ans = Read-Host 'ย้ายเลยไหม? พิมพ์ y แล้วกด Enter (กด Enter เฉยๆ = ยกเลิก)'
+  if ($ans -notmatch '^[Yy]') { Write-Host 'ยกเลิก — ไม่ได้แตะอะไร'; return }
+  $ok = 0; $fail = @(); $i = 0
+  foreach ($c in $list) {
+    $i++
+    Write-Host ''
+    Write-Host "[$i/$($list.Count)] $(Show-P $c.Path)"
+    $st = Get-ProjState $c.Path $vl
+    if ($st -ne 'ok') { Write-Host "  ย้ายไปพร้อมโฟลเดอร์แม่แล้ว / ไม่ต้องย้าย ($st)"; $ok++; continue }
+    $r = $false
+    try { $r = Invoke-ProjectIn $c.Path $vl 'go' } catch { Write-Host "  ✗ ผิดพลาด: $($_.Exception.Message)" }
+    if ($r) { $ok++ } else { $fail += $c.Path }
+  }
+  Write-Host ''
+  if ($fail.Count -eq 0) { Write-Host "✓ เสร็จครบ $ok โฟลเดอร์" }
+  else {
+    Write-Host "! สำเร็จ $ok จาก $($list.Count) — ไม่สำเร็จ (ของเดิมไม่ถูกแตะ ดูเหตุผลข้างบน):"
+    foreach ($f in $fail) { Write-Host "  • $(Show-P $f)" }
+  }
+}
+
 # Ctrl-E (เรียกจาก fzf execute) — popup บนจอแยก แล้วกลับรายการ
 if ($ProjectMove) {
   Open-Ui '📁 Ctrl-E · ย้ายโปรเจกต์'
@@ -1578,6 +1683,7 @@ switch ($Line) {
   'lock-cleanup' { Invoke-VaultCleanup; exit 0 }
   'lock-reset'   { Invoke-VaultReset; exit 0 }
   'lock-auto'    { Set-SleepTask ($Sel -ne 'off'); exit 0 }
+  'lock-projects' { Invoke-LockProjects @($Sel, $Cur, $Target); exit 0 }
 }
 
 if ($ListOnly) {
@@ -1631,7 +1737,7 @@ if ($PreviewLine) {
   exit 0
 }
 
-$ver = 54
+$ver = 55
 $verCache = Join-Path $env:LOCALAPPDATA 'ccrm-latest'
 # เช็คเวอร์ชันใหม่ทุกครั้งที่เปิด (รอไม่เกิน 3 วิ) — เน็ตหลุดใช้ค่าล่าสุดที่จำไว้
 $latest = $null
