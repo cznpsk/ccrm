@@ -1095,7 +1095,7 @@ pub(crate) mod win {
             let re = regex::Regex::new("\x1b\\[[0-9;?]*[A-Za-z]").unwrap();
             t = re.replace_all(&t, "").into_owned();
         }
-        t.replace("🔒📁", "[ล็อก+โฟลเดอร์]").replace('🔒', "[ล็อก]").replace(['📁', '📂'], "").replace('⛔', "×").replace('⚠', "!")
+        t.replace("🔒📁", "[ล็อก+โฟลเดอร์]").replace('🔒', "[ล็อก]").replace(['📁', '📂', '📄'], "").replace('⛔', "×").replace('⚠', "!")
     }
 
     fn ui_open(ctx: &Ctx, title: &str) {

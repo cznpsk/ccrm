@@ -1337,7 +1337,7 @@ function Open-Ui([string]$title) {
 # อีโมจิ (🔒📁⛔⚠) ใน popup ใต้ fzf ทำให้ ConPTY ค้างกลางทาง (ทดสอบบน VM ผ่าน ssh) — แปลงเป็นข้อความก่อนพิมพ์
 function Format-UiText([string]$t) {
   if (-not $script:VtOn) { $t = $t -replace "$([char]27)\[[0-9;?]*[A-Za-z]", '' }
-  return ($t -replace '🔒📁', '[ล็อก+โฟลเดอร์]' -replace '🔒', '[ล็อก]' -replace '📁', '' -replace '📂', '' -replace '⛔', '×' -replace '⚠', '!')
+  return ($t -replace '🔒📁', '[ล็อก+โฟลเดอร์]' -replace '🔒', '[ล็อก]' -replace '📁', '' -replace '📂', '' -replace '📄', '' -replace '⛔', '×' -replace '⚠', '!')
 }
 function Say([string]$t) { [Console]::WriteLine("  $cC│$c0  " + (Format-UiText $t) + $c0) }
 function Close-Ui {
