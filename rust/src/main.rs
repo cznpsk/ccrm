@@ -1,8 +1,9 @@
-// ccrm (Rust beta) — phase 1: รายการแชท + fzf + resume
-// งานที่ยังไม่พอร์ต (ล็อก/ปลดล็อก/ตั้งค่าวอลต์/ย้ายโปรเจกต์/ตัวเฝ้า/อัปเดต) ส่งต่อให้สคริปต์เดิมที่ติดตั้งข้างกัน
+// ccrm (Rust beta) — phase 1: รายการแชท + fzf + resume · phase 2: lock / unlock / lock-status
+// งานที่ยังไม่พอร์ต (ตั้งค่าวอลต์/ย้ายโปรเจกต์/ตัวเฝ้า/อัปเดต) ส่งต่อให้สคริปต์เดิมที่ติดตั้งข้างกัน
 //   mac: ccrm-legacy (bash) · Windows: ccrm-core.ps1
 mod ctx;
 mod list;
+mod vault;
 
 use ctx::{p2s, Ctx};
 use std::env;
@@ -27,6 +28,23 @@ fn main() {
         Some("--tab") => tab(&ctx, &args[1..]),
         Some("--delete") => delete(args.get(1).map(String::as_str).unwrap_or("")),
         Some("--version") | Some("-V") => println!("ccrm {}", VER),
+        // phase 2: ล็อก/ปลดล็อกเป็น Rust แล้ว (mac: lock --auto จาก sleepwatcher · Windows: -Auto จาก task)
+        Some("lock") => {
+            #[cfg(windows)]
+            win::init();
+            let auto = args[1..].iter().any(|a| a == "--auto" || a.eq_ignore_ascii_case("-auto"));
+            std::process::exit(vault::lock(&ctx, auto));
+        }
+        Some("unlock") => {
+            #[cfg(windows)]
+            win::init();
+            std::process::exit(vault::unlock(&ctx));
+        }
+        Some("lock-status") => {
+            #[cfg(windows)]
+            win::init();
+            std::process::exit(vault::status(&ctx));
+        }
         Some(_) => delegate(&ctx, &args),
     }
 }
@@ -67,11 +85,6 @@ fn delegate(ctx: &Ctx, args: &[String]) -> ! {
         let code = c.status().ok().and_then(|s| s.code()).unwrap_or(1);
         std::process::exit(code);
     }
-}
-
-/// เรียกสคริปต์เดิมแล้วรอ (ใช้ตอนปลดล็อกก่อนเปิดรายการ)
-fn legacy_run(ctx: &Ctx, args: &[&str]) -> bool {
-    legacy_cmd(ctx).args(args).status().map(|s| s.success()).unwrap_or(false)
 }
 
 // ---------------- คำสั่งย่อยที่ fzf เรียก ----------------
@@ -205,12 +218,14 @@ fn ui(ctx: &Ctx) {
         std::process::exit(1);
     }
     let ic = &ctx.ic;
-    // ล็อกอยู่ — ให้สคริปต์เดิมปลดก่อน (Enter ว่าง = ออก)
+    // ล็อกอยู่ — ปลดก่อน (Enter ว่าง = ออก)
     let mut lock_note = String::new();
+    #[cfg(target_os = "macos")]
+    vault::heal_lid_plist(ctx);
     if ctx.vault_configured() {
         if !vault_mounted(ctx) {
             println!("{} session ถูกล็อกอยู่ (Enter ว่าง = ออก)", ic.lock.trim());
-            if !legacy_run(ctx, &["unlock"]) || !vault_mounted(ctx) {
+            if vault::unlock(ctx) != 0 || !vault_mounted(ctx) {
                 std::process::exit(1);
             }
             // Enter ที่ค้างจากช่องรหัสจะหลุดเข้า fzf กลายเป็นกด resume — ล้างทิ้งก่อน
@@ -273,7 +288,7 @@ fn ui(ctx: &Ctx) {
         let (l, e) = {
             let ps = legacy_ps(ctx);
             (
-                format!("ctrl-l:execute({ps} lock >CON)+abort"),
+                format!("ctrl-l:execute({me} lock <CON >CON)+abort"),
                 format!("ctrl-e:execute({ps} -ProjectMove -Target {{1}} -Sel {{2}} <CON >CON)+reload({me} --list)"),
             )
         };
@@ -281,7 +296,7 @@ fn ui(ctx: &Ctx) {
         let (l, e) = {
             let lg = q(&ctx.legacy());
             (
-                format!("ctrl-l:execute({lg} lock > /dev/tty)+abort"),
+                format!("ctrl-l:execute({me} lock > /dev/tty)+abort"),
                 format!("ctrl-e:execute({lg} project-move {{1}} {{2}} < /dev/tty > /dev/tty 2>&1)+reload({me} --list)"),
             )
         };
