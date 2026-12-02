@@ -10,7 +10,7 @@ pub use mac::{clear_history, heal_lid_plist, lock, status, unlock};
 pub use win::{lock, protect_vault_dirs, run_ps, status, unlock};
 
 #[cfg(not(windows))]
-mod mac {
+pub(crate) mod mac {
     use crate::ctx::{p2s, Ctx};
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -28,11 +28,11 @@ mod mac {
         cfg!(target_os = "macos")
     }
 
-    fn img(ctx: &Ctx) -> PathBuf {
+    pub(crate) fn img(ctx: &Ctx) -> PathBuf {
         ctx.home.join("Library/Application Support/.ws.sparsebundle")
     }
 
-    fn claude_tmp() -> PathBuf {
+    pub(crate) fn claude_tmp() -> PathBuf {
         // ไม่อิง HOME เลยเปิดให้ override ตอนเทสต์ (เหมือน CCRM_CLAUDE_TMP ของสคริปต์)
         match std::env::var("CCRM_CLAUDE_TMP") {
             Ok(s) if !s.is_empty() => PathBuf::from(s),
@@ -40,7 +40,7 @@ mod mac {
         }
     }
 
-    fn tilde(ctx: &Ctx, p: &str) -> String {
+    pub(crate) fn tilde(ctx: &Ctx, p: &str) -> String {
         let h = ctx.home_s();
         match p.strip_prefix(&h) {
             Some(r) if !h.is_empty() => format!("~{}", r),
@@ -53,7 +53,7 @@ mod mac {
     }
 
     /// อ่านบรรทัดจาก /dev/tty (ไม่มี tty = ว่าง → ยกเลิก เหมือน read < /dev/tty ที่ล้ม)
-    fn tty_line() -> String {
+    pub(crate) fn tty_line() -> String {
         flush();
         let Ok(f) = fs::File::open("/dev/tty") else { return String::new() };
         let mut s = String::new();
@@ -61,12 +61,12 @@ mod mac {
         s.trim_end_matches(['\n', '\r']).to_string()
     }
 
-    fn yes(s: &str) -> bool {
+    pub(crate) fn yes(s: &str) -> bool {
         s.starts_with(['y', 'Y'])
     }
 
     /// _read_pw: prompt ลง /dev/tty, ปิด echo, อ่าน, ขึ้นบรรทัดใหม่
-    fn read_pw(prompt: &str) -> String {
+    pub(crate) fn read_pw(prompt: &str) -> String {
         let Ok(mut tty) = fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else { return String::new() };
         let _ = tty.write_all(prompt.as_bytes());
         let _ = tty.flush();
@@ -94,11 +94,11 @@ mod mac {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    fn mounted(ctx: &Ctx) -> bool {
+    pub(crate) fn mounted(ctx: &Ctx) -> bool {
         ctx.vault_mounted()
     }
 
-    fn notify(msg: &str, auto: bool) {
+    pub(crate) fn notify(msg: &str, auto: bool) {
         println!("{}", msg);
         if auto {
             let _ = Command::new("osascript")
@@ -110,16 +110,16 @@ mod mac {
         }
     }
 
-    fn out(cmd: &str, args: &[&str]) -> String {
+    pub(crate) fn out(cmd: &str, args: &[&str]) -> String {
         Command::new(cmd).args(args).stderr(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
     }
 
-    fn detach(mp: &Path) -> bool {
+    pub(crate) fn detach(mp: &Path) -> bool {
         Command::new("hdiutil").arg("detach").arg(mp).arg("-quiet").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
     }
 
     /// process ที่ถือไฟล์ในวอลต์อยู่ (lsof -t +f) ไม่นับตัวเอง
-    fn busy(mp: &Path) -> Vec<i32> {
+    pub(crate) fn busy(mp: &Path) -> Vec<i32> {
         let me = std::process::id() as i32;
         let mut v: Vec<i32> = out("lsof", &["-t", "+f", "--", &p2s(mp)]).lines().filter_map(|l| l.trim().parse().ok()).filter(|p| *p != me).collect();
         v.sort_unstable();
@@ -127,13 +127,13 @@ mod mac {
         v
     }
 
-    fn comm(p: i32) -> String {
+    pub(crate) fn comm(p: i32) -> String {
         let c = out("ps", &["-o", "comm=", "-p", &p.to_string()]);
         let c = c.trim_end_matches('\n');
         c.rsplit('/').next().unwrap_or("").to_string()
     }
 
-    fn is_ai(p: i32) -> bool {
+    pub(crate) fn is_ai(p: i32) -> bool {
         let c = comm(p);
         if matches!(c.as_str(), "claude" | "codex" | "kimi" | "gemini") {
             return true;
@@ -144,20 +144,20 @@ mod mac {
     }
 
     /// _proc_list: บรรทัด "pid comm" จาก ps ตรงตัว
-    fn proc_lines(ps: &[i32]) -> Vec<String> {
+    pub(crate) fn proc_lines(ps: &[i32]) -> Vec<String> {
         ps.iter().flat_map(|p| out("ps", &["-o", "pid=,comm=", "-p", &p.to_string()]).lines().map(str::to_string).collect::<Vec<_>>()).collect()
     }
 
     /// ชื่อโปรแกรม (awk '{print $2}' | xargs basename)
-    fn proc_names(ps: &[i32]) -> Vec<String> {
+    pub(crate) fn proc_names(ps: &[i32]) -> Vec<String> {
         proc_lines(ps).iter().filter_map(|l| l.split_whitespace().nth(1).map(|s| s.rsplit('/').next().unwrap_or(s).to_string())).collect()
     }
 
-    fn alive(p: i32) -> bool {
+    pub(crate) fn alive(p: i32) -> bool {
         unsafe { libc::kill(p, 0) == 0 }
     }
 
-    fn term_wait(ps: &[i32]) -> Vec<i32> {
+    pub(crate) fn term_wait(ps: &[i32]) -> Vec<i32> {
         for p in ps {
             unsafe { libc::kill(*p, libc::SIGTERM) };
         }
@@ -173,7 +173,7 @@ mod mac {
     }
 
     // ---------------- ลิงก์ของค่ายอื่น (ไม่ adopt — แค่ซ่อม symlink) ----------------
-    fn vault_links(ctx: &Ctx) {
+    pub(crate) fn vault_links(ctx: &Ctx) {
         let mp = ctx.vault_mp();
         for (name, inner) in LINKS {
             let src = ctx.home.join(name);
@@ -250,17 +250,17 @@ mod mac {
         }
     }
 
-    fn entries(d: &Path) -> Vec<String> {
+    pub(crate) fn entries(d: &Path) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(d).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
         v.sort();
         v
     }
 
-    fn chmod(p: &Path, m: u32) {
+    pub(crate) fn chmod(p: &Path, m: u32) {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(m));
     }
 
-    fn seal(ctx: &Ctx) {
+    pub(crate) fn seal(ctx: &Ctx) {
         let mp = ctx.vault_mp();
         if !mounted(ctx) && mp.is_dir() {
             let e = entries(&mp);
@@ -276,7 +276,7 @@ mod mac {
     }
 
     // ---------------- ปลดล็อก ----------------
-    fn attach(ctx: &Ctx) -> bool {
+    pub(crate) fn attach(ctx: &Ctx) -> bool {
         let mp = ctx.vault_mp();
         for i in 1..=3 {
             let pw = read_pw("🔒 รหัสผ่านวอลต์: ");
@@ -585,7 +585,7 @@ mod mac {
 }
 
 #[cfg(windows)]
-mod win {
+pub(crate) mod win {
     use crate::ctx::{p2s, starts_with_ci, strip_verbatim, Ctx};
     use std::fs;
     use std::io::{BufRead, Write};
@@ -600,7 +600,7 @@ mod win {
         let _ = std::io::stdout().flush();
     }
 
-    fn vc_exe() -> Option<PathBuf> {
+    pub(crate) fn vc_exe() -> Option<PathBuf> {
         for v in ["ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(d) = std::env::var_os(v) {
                 let p = Path::new(&d).join("VeraCrypt").join("VeraCrypt.exe");
@@ -612,17 +612,17 @@ mod win {
         None
     }
 
-    fn drive_exists(l: char) -> bool {
+    pub(crate) fn drive_exists(l: char) -> bool {
         Path::new(&format!("{}:\\", l)).exists()
     }
 
-    fn free_letter() -> Option<char> {
+    pub(crate) fn free_letter() -> Option<char> {
         let used = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
         ['V', 'W', 'Y', 'Z', 'U', 'T', 'S', 'R', 'Q', 'P'].into_iter().find(|l| used & (1 << (*l as u32 - 'A' as u32)) == 0)
     }
 
     /// Read-Host: "<prompt>: " แล้วอ่านบรรทัด
-    fn read_host(prompt: &str) -> String {
+    pub(crate) fn read_host(prompt: &str) -> String {
         print!("{}: ", prompt);
         flush();
         let mut s = String::new();
@@ -630,12 +630,12 @@ mod win {
         s.trim_end_matches(['\n', '\r']).to_string()
     }
 
-    fn yes(s: &str) -> bool {
+    pub(crate) fn yes(s: &str) -> bool {
         s.starts_with(['y', 'Y'])
     }
 
     /// Read-Pw: ปิด echo ของ console ระหว่างพิมพ์
-    fn read_pw(prompt: &str) -> String {
+    pub(crate) fn read_pw(prompt: &str) -> String {
         use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, SetConsoleMode, STD_INPUT_HANDLE};
         print!("{}: ", prompt);
         flush();
@@ -654,7 +654,7 @@ mod win {
         s.trim_end_matches(['\n', '\r']).to_string()
     }
 
-    fn vc_mount(vc: &Path, file: &Path, l: char, pw: &str) -> bool {
+    pub(crate) fn vc_mount(vc: &Path, file: &Path, l: char, pw: &str) -> bool {
         let _ = Command::new(vc)
             .arg("/volume")
             .arg(file)
@@ -671,7 +671,7 @@ mod win {
         false
     }
 
-    fn vc_dismount(l: char) -> bool {
+    pub(crate) fn vc_dismount(l: char) -> bool {
         let Some(vc) = vc_exe() else { return false };
         let _ = Command::new(vc).args(["/dismount", &l.to_string(), "/quit", "/silent"]).stdout(Stdio::null()).status();
         for _ in 0..10 {
@@ -683,16 +683,16 @@ mod win {
         false
     }
 
-    fn is_junction(p: &Path) -> bool {
+    pub(crate) fn is_junction(p: &Path) -> bool {
         fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false)
     }
 
-    fn link_target(p: &Path) -> String {
+    pub(crate) fn link_target(p: &Path) -> String {
         fs::read_link(p).map(|t| strip_verbatim(&p2s(&t))).unwrap_or_default()
     }
 
     /// Set-Junction: ไม่ใช่ junction = false · ชี้ถูกแล้ว = true · ชี้ที่อื่น = ลบตัวลิงก์แล้วสร้างใหม่
-    fn set_junction(p: &Path, target: &str) -> bool {
+    pub(crate) fn set_junction(p: &Path, target: &str) -> bool {
         if fs::symlink_metadata(p).is_ok() {
             if !is_junction(p) {
                 return false;
@@ -707,7 +707,7 @@ mod win {
         true
     }
 
-    fn read_lines(p: &Path) -> Vec<String> {
+    pub(crate) fn read_lines(p: &Path) -> Vec<String> {
         fs::read_to_string(p).map(|s| s.trim_start_matches('\u{feff}').lines().map(|l| l.trim_end_matches('\r').to_string()).collect()).unwrap_or_default()
     }
 
@@ -804,7 +804,7 @@ if ($repair) { try { [System.IO.File]::WriteAllText($marker, '1') } catch {} }
     }
 
     // ---------------- Sync-VaultLinks (ไม่ adopt) ----------------
-    fn sync_links(ctx: &Ctx, l: char, protect: bool) {
+    pub(crate) fn sync_links(ctx: &Ctx, l: char, protect: bool) {
         for (k, inner) in LINKS {
             let src = ctx.home.join(k);
             let dst = format!("{}:\\{}", l, inner);
@@ -901,9 +901,9 @@ if ($repair) { try { [System.IO.File]::WriteAllText($marker, '1') } catch {} }
     }
 
     // ---------------- AI CLI ที่เปิดอยู่ (Get-AiProcs) ----------------
-    struct Proc {
-        id: u32,
-        name: String,
+    pub(crate) struct Proc {
+        pub(crate) id: u32,
+        pub(crate) name: String,
     }
 
     fn cmdline(pid: u32) -> String {
@@ -932,7 +932,7 @@ if ($repair) { try { [System.IO.File]::WriteAllText($marker, '1') } catch {} }
         }
     }
 
-    fn ai_procs() -> Vec<Proc> {
+    pub(crate) fn ai_procs() -> Vec<Proc> {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
         let re = regex::Regex::new(r"[\\/](codex|gemini|kimi|claude-code)[\\/ ]").unwrap();
@@ -971,7 +971,7 @@ if ($repair) { try { [System.IO.File]::WriteAllText($marker, '1') } catch {} }
         v
     }
 
-    fn stop(ps: &[Proc]) {
+    pub(crate) fn stop(ps: &[Proc]) {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
         for p in ps {

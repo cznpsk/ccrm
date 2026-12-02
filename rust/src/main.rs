@@ -5,6 +5,7 @@
 mod auto;
 mod ctx;
 mod list;
+mod proj;
 mod update;
 mod vault;
 
@@ -15,7 +16,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-const VER: &str = concat!("v", env!("CARGO_PKG_VERSION"), "-beta");
+// release build: CI ตั้ง CCRM_REL=57 → หัวรายการโชว์ v57 + เช็คอัปเดตจาก releases/latest/VERSION · beta ไม่ตั้ง
+const REL: Option<&str> = option_env!("CCRM_REL");
+const VER: &str = match option_env!("CCRM_VER") {
+    Some(v) => v,
+    None => concat!("v", env!("CARGO_PKG_VERSION"), "-beta"),
+};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -60,10 +66,38 @@ fn main() {
         }
         #[cfg(not(windows))]
         Some("lid-watch") => std::process::exit(auto::lid_watch(&ctx)),
+        // phase 4
+        Some("project-move") => {
+            #[cfg(windows)]
+            win::init();
+            let a = |i: usize| args.get(i).map(String::as_str).unwrap_or("").to_string();
+            std::process::exit(proj::project_move(&ctx, &a(1), &a(2)));
+        }
+        Some("project-out") => {
+            #[cfg(windows)]
+            win::init();
+            std::process::exit(proj::project_out(&ctx, args.get(1).map(String::as_str).unwrap_or("")));
+        }
+        Some("lock-projects") => {
+            #[cfg(windows)]
+            win::init();
+            std::process::exit(proj::lock_projects(&ctx, &args[1..]));
+        }
+        Some("lock-cleanup") => {
+            #[cfg(windows)]
+            win::init();
+            std::process::exit(proj::cleanup(&ctx));
+        }
         Some("update") => {
             #[cfg(windows)]
             win::init();
-            std::process::exit(update::run(&ctx, args.get(1).map(String::as_str) == Some("beta")));
+            // ccrm update [beta|script] — ส่งช่องทางต่อให้ตัวติดตั้ง (ไม่ระบุ = ตัวปกติ)
+            let ch = match args.get(1).map(String::as_str) {
+                Some("beta") => "beta",
+                Some("script") => "script",
+                _ => "",
+            };
+            std::process::exit(update::run(&ctx, ch));
         }
         Some(_) => delegate(&ctx, &args),
     }
@@ -73,7 +107,7 @@ fn main() {
 fn legacy_cmd(ctx: &Ctx) -> Command {
     let l = ctx.legacy();
     if !l.is_file() {
-        eprintln!("ไม่พบสคริปต์เดิม ({}) — ติดตั้งใหม่: ccrm update beta", p2s(&l));
+        eprintln!("ไม่พบสคริปต์เดิม ({}) — ติดตั้งใหม่: {}", p2s(&l), if REL.is_some() { "ccrm update" } else { "ccrm update beta" });
         std::process::exit(1);
     }
     #[cfg(windows)]
@@ -157,11 +191,6 @@ fn q(p: &Path) -> String {
 
 fn self_q(ctx: &Ctx) -> String {
     q(&ctx.exe)
-}
-
-#[cfg(windows)]
-fn legacy_ps(ctx: &Ctx) -> String {
-    format!("powershell -NoProfile -ExecutionPolicy Bypass -File {}", q(&ctx.legacy()))
 }
 
 // ---------------- หา exe ใน PATH (Windows ต้องดู PATHEXT — claude/codex จาก npm เป็น .cmd) ----------------
@@ -319,21 +348,15 @@ fn ui(ctx: &Ctx) {
     if !lock_note.is_empty() {
         // execute+abort ไม่ใช่ become — output ของ lock ห้ามไหลไปเป็นผลลัพธ์ของ fzf
         #[cfg(windows)]
-        let (l, e) = {
-            let ps = legacy_ps(ctx);
-            (
-                format!("ctrl-l:execute({me} lock <CON >CON)+abort"),
-                format!("ctrl-e:execute({ps} -ProjectMove -Target {{1}} -Sel {{2}} <CON >CON)+reload({me} --list)"),
-            )
-        };
+        let (l, e) = (
+            format!("ctrl-l:execute({me} lock <CON >CON)+abort"),
+            format!("ctrl-e:execute({me} project-move {{1}} {{2}} <CON >CON)+reload({me} --list)"),
+        );
         #[cfg(not(windows))]
-        let (l, e) = {
-            let lg = q(&ctx.legacy());
-            (
-                format!("ctrl-l:execute({me} lock > /dev/tty)+abort"),
-                format!("ctrl-e:execute({lg} project-move {{1}} {{2}} < /dev/tty > /dev/tty 2>&1)+reload({me} --list)"),
-            )
-        };
+        let (l, e) = (
+            format!("ctrl-l:execute({me} lock > /dev/tty)+abort"),
+            format!("ctrl-e:execute({me} project-move {{1}} {{2}} < /dev/tty > /dev/tty 2>&1)+reload({me} --list)"),
+        );
         fa.extend(["--bind".into(), l, "--bind".into(), e]);
     }
 
@@ -543,7 +566,8 @@ fn resume(ctx: &Ctx, picked: &str) {
 }
 
 #[cfg(windows)]
-mod win {
+pub(crate) mod win {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
     use windows_sys::Win32::System::Console::{
@@ -558,20 +582,65 @@ mod win {
         enable_vt();
     }
 
-    /// conhost: fzf ปิด processed output ไว้ → \n ขึ้นเป็น ◙ / ESC[ ขึ้นดิบ — เปิด processed+wrap+VT บน CONOUT$ เอง
-    pub fn enable_vt() {
+    static OLD_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+    static VT_ON: AtomicBool = AtomicBool::new(false);
+
+    fn conout<T>(f: impl FnOnce(windows_sys::Win32::Foundation::HANDLE) -> T) -> Option<T> {
         let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
         unsafe {
             let h = CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
             if h == INVALID_HANDLE_VALUE || h.is_null() {
-                return;
+                return None;
             }
+            let r = f(h);
+            CloseHandle(h);
+            Some(r)
+        }
+    }
+
+    /// conhost: fzf ปิด processed output ไว้ → \n ขึ้นเป็น ◙ / ESC[ ขึ้นดิบ — เปิด processed+wrap+VT บน CONOUT$ เอง
+    /// (Enable-ConsoleVt) จำโหมดเดิมไว้ให้ restore_mode · VT เปิดไม่ได้ (conhost เก่า) = vt_on() เป็น false
+    pub fn enable_vt() {
+        conout(|h| unsafe {
             let mut m = 0u32;
             if GetConsoleMode(h, &mut m) != 0 {
-                SetConsoleMode(h, m | 0x7);
+                let _ = OLD_MODE.compare_exchange(u32::MAX, m, Ordering::SeqCst, Ordering::SeqCst);
+                if SetConsoleMode(h, m | 0x7) != 0 {
+                    let mut c = 0u32;
+                    GetConsoleMode(h, &mut c);
+                    VT_ON.store(c & 4 != 0, Ordering::SeqCst);
+                } else {
+                    SetConsoleMode(h, m | 1);
+                }
             }
-            CloseHandle(h);
+        });
+    }
+
+    pub fn vt_on() -> bool {
+        VT_ON.load(Ordering::SeqCst)
+    }
+
+    /// Restore-ConsoleMode
+    pub fn restore_mode() {
+        let m = OLD_MODE.load(Ordering::SeqCst);
+        if m != u32::MAX {
+            conout(|h| unsafe { SetConsoleMode(h, m) });
         }
+    }
+
+    /// ความกว้างหน้าต่าง console ($Host.UI.RawUI.WindowSize.Width)
+    pub fn width() -> i64 {
+        use windows_sys::Win32::System::Console::{GetConsoleScreenBufferInfo, CONSOLE_SCREEN_BUFFER_INFO};
+        conout(|h| unsafe {
+            let mut i: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+            if GetConsoleScreenBufferInfo(h, &mut i) != 0 {
+                (i.srWindow.Right - i.srWindow.Left + 1) as i64
+            } else {
+                0
+            }
+        })
+        .filter(|w| *w > 0)
+        .unwrap_or(80)
     }
 
     pub fn flush_input() {

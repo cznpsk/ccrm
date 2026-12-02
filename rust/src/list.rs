@@ -801,7 +801,7 @@ pub fn cwd_of(ctx: &Ctx, it: &Item) -> String {
 }
 
 // ---------------- cache ----------------
-fn read_lines(p: &Path) -> Vec<String> {
+pub fn read_lines(p: &Path) -> Vec<String> {
     match fs::read(p) {
         Ok(b) => String::from_utf8_lossy(&b).lines().map(|l| l.trim_end_matches('\r').to_string()).collect(),
         Err(_) => vec![],
@@ -810,7 +810,7 @@ fn read_lines(p: &Path) -> Vec<String> {
 
 const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
-fn append(p: &Path, line: &str) {
+pub fn append(p: &Path, line: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
         let _ = f.write_all(format!("{}{}", line, NL).as_bytes());
     }

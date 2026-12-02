@@ -1,4 +1,4 @@
-// phase 3: อัปเดต — ccrm update (กลับเป็นสคริปต์) · ccrm update beta (ตัว Rust รุ่นล่าสุด)
+// phase 3: อัปเดต — ช่องทางเดียวกับสคริปต์ v57: ccrm update (ตัวปกติ) · ccrm update beta · ccrm update script (สคริปต์อย่างเดียว)
 // + เช็ค beta-* ใหม่ตอนเปิด ccrm (ก่อนถามรหัสปลดล็อก) เทียบกับเวอร์ชันของตัวนี้
 use crate::ctx::Ctx;
 use std::path::PathBuf;
@@ -16,21 +16,22 @@ fn ts() -> u64 {
 
 /// mac: exec ตัวติดตั้ง (install.sh เขียนไบนารีใหม่ทับด้วย mv — ทำได้แม้ตัวนี้รันอยู่)
 #[cfg(not(windows))]
-pub fn run(_ctx: &Ctx, beta: bool) -> i32 {
+pub fn run(_ctx: &Ctx, channel: &str) -> i32 {
     use std::os::unix::process::CommandExt;
-    let s = format!("curl -fsSL '{RAW}/install.sh?ts={}' | bash{}", ts(), if beta { " -s beta" } else { "" });
+    let s = format!("curl -fsSL '{RAW}/install.sh?ts={}' | bash{}", ts(), if channel.is_empty() { String::new() } else { format!(" -s {}", channel) });
     let e = Command::new("bash").arg("-c").arg(s).exec();
     eprintln!("เรียกตัวติดตั้งไม่ได้: {}", e);
     1
 }
 
 /// Windows: exe ที่กำลังรันเขียนทับ/ลบไม่ได้แต่เปลี่ยนชื่อได้ — ย้ายเป็น .old ก่อน แล้วค่อยรัน install.ps1
-/// กลับเป็นสคริปต์ = ตั้ง task ล็อกอัตโนมัติกลับไปเรียก ccrm-core.ps1 ก่อน (ไม่งั้น task ชี้ ccrm.exe ที่หายไป)
+/// script = ตั้ง task ล็อกอัตโนมัติกลับไปเรียก ccrm-core.ps1 ก่อน (ไม่งั้น task ชี้ ccrm.exe ที่หายไป)
 #[cfg(windows)]
-pub fn run(ctx: &Ctx, beta: bool) -> i32 {
+pub fn run(ctx: &Ctx, channel: &str) -> i32 {
     let bin = ctx.home.join("bin");
     let exe = bin.join("ccrm.exe");
-    if !beta && crate::auto::task_exists() {
+    let script = channel == "script";
+    if script && crate::auto::task_exists() {
         crate::auto::set_sleep_task(true, false, true);
     }
     let mut moved: Option<PathBuf> = None;
@@ -45,17 +46,17 @@ pub fn run(ctx: &Ctx, beta: bool) -> i32 {
     }
     let ps = format!(
         "$ProgressPreference = 'SilentlyContinue'\n{}\n$u = '{RAW}/install.ps1?ts={}'\n$c = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri $u).Content\nif ($c -is [byte[]]) {{ $c = [System.Text.Encoding]::UTF8.GetString($c) }}\nInvoke-Expression ([string]$c).TrimStart([char]0xFEFF)\n",
-        if beta { "$env:CCRM_CHANNEL = 'beta'" } else { "Remove-Item Env:CCRM_CHANNEL -ErrorAction SilentlyContinue" },
+        if channel.is_empty() { "Remove-Item Env:CCRM_CHANNEL -ErrorAction SilentlyContinue".to_string() } else { format!("$env:CCRM_CHANNEL = '{}'", channel) },
         ts()
     );
     let rc = crate::vault::run_ps(&ps, false);
-    // ลง beta ไม่สำเร็จ (โหลดไม่ได้) — คืนตัวเดิม ไม่ให้หล่นไปเป็นสคริปต์เงียบๆ
-    if beta && !exe.exists() {
+    // ลงตัว Rust ไม่สำเร็จ (โหลดไม่ได้) — คืนตัวเดิม ไม่ให้หล่นไปเป็นสคริปต์เงียบๆ
+    if !script && !exe.exists() {
         if let Some(o) = &moved {
             let _ = std::fs::rename(o, &exe);
         }
     }
-    if !beta && !exe.exists() && !bin.join("ccrm-core.ps1").exists() {
+    if script && !exe.exists() && !bin.join("ccrm-core.ps1").exists() {
         if let Some(o) = &moved {
             let _ = std::fs::rename(o, &exe);
         }
@@ -113,8 +114,47 @@ fn latest(ctx: &Ctx) -> Option<String> {
     }
 }
 
+/// ตัว release (CCRM_REL): เทียบกับ releases/latest/VERSION เหมือนสคริปต์ (รอไม่เกิน 3 วิ, เน็ตหลุดใช้ค่าที่จำไว้)
+fn latest_rel(ctx: &Ctx) -> Option<u32> {
+    #[cfg(windows)]
+    let cache = ctx.lad.join("ccrm-latest.txt");
+    #[cfg(not(windows))]
+    let cache = ctx.home.join(".cache/ccrm-latest");
+    let got = crate::cmd("curl")
+        .args(["-fsSL", "--max-time", "3", &format!("{RAW}/VERSION?ts={}", ts())])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .and_then(|s| s.parse::<u32>().ok());
+    match got {
+        Some(v) => {
+            if let Some(d) = cache.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(&cache, format!("{}\n", v));
+            Some(v)
+        }
+        None => std::fs::read_to_string(&cache).ok().and_then(|s| s.trim().parse::<u32>().ok()),
+    }
+}
+
 /// มีเวอร์ชันใหม่ — ถามก่อนใช้งาน (ลูกศร + Enter, Esc = ข้าม) · คืนข้อความต่อท้ายหัว fzf
+/// release = เทียบ releases/latest/VERSION → อัปเดตเป็นตัวปกติ · beta = เทียบ beta-* ล่าสุด → อัปเดต beta
 pub fn check(ctx: &Ctx) -> String {
+    if let Some(cur) = crate::REL.and_then(|v| v.parse::<u32>().ok()) {
+        let Some(latest) = latest_rel(ctx) else { return String::new() };
+        if latest <= cur {
+            return String::new();
+        }
+        let ch = crate::pick(&[&format!("up\tอัพเดทเป็น v{} เลย", latest), &format!("skip\tข้ามไปก่อน (ใช้ v{} ต่อ)", cur)], "⬆ มีเวอร์ชันใหม่ของ ccrm");
+        if ch.starts_with("up") {
+            relaunch_after(ctx, "");
+        }
+        return if cfg!(windows) { format!("  |  v{} มาแล้ว", latest) } else { format!("  |  ⬆ v{} มาแล้ว", latest) };
+    }
     let Some(tag) = latest(ctx) else { return String::new() };
     if nums(&tag) <= nums(env!("CARGO_PKG_VERSION")) {
         return String::new();
@@ -124,7 +164,7 @@ pub fn check(ctx: &Ctx) -> String {
         "⬆ มีเวอร์ชันใหม่ของ ccrm",
     );
     if ch.starts_with("update") {
-        relaunch_after(ctx);
+        relaunch_after(ctx, "beta");
     }
     if cfg!(windows) {
         format!("  |  {} มาแล้ว", tag)
@@ -135,9 +175,10 @@ pub fn check(ctx: &Ctx) -> String {
 
 /// อัปเดตเสร็จแล้วเปิด ccrm ตัวใหม่ (curl … | bash แล้ว exec ~/.local/bin/ccrm)
 #[cfg(not(windows))]
-fn relaunch_after(ctx: &Ctx) {
+fn relaunch_after(ctx: &Ctx, channel: &str) {
     use std::os::unix::process::CommandExt;
-    let s = format!("curl -fsSL '{RAW}/install.sh?ts={}' | bash -s beta; exec \"$HOME/.local/bin/ccrm\"", ts());
+    let arg = if channel.is_empty() { String::new() } else { format!(" -s {}", channel) };
+    let s = format!("curl -fsSL '{RAW}/install.sh?ts={}' | bash{}; exec \"$HOME/.local/bin/ccrm\"", ts(), arg);
     let _ = ctx;
     let e = Command::new("bash").arg("-c").arg(s).exec();
     eprintln!("เรียกตัวติดตั้งไม่ได้: {}", e);
@@ -145,8 +186,8 @@ fn relaunch_after(ctx: &Ctx) {
 }
 
 #[cfg(windows)]
-fn relaunch_after(ctx: &Ctx) {
-    run(ctx, true);
+fn relaunch_after(ctx: &Ctx, channel: &str) {
+    run(ctx, channel);
     let bin = ctx.home.join("bin");
     let exe = bin.join("ccrm.exe");
     let st = if exe.exists() {
