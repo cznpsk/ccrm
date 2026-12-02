@@ -4,7 +4,7 @@
 // ตัว beta ชี้ task/plist ไปที่ไบนารีที่ติดตั้งไว้ (~/.local/bin/ccrm, ~\bin\ccrm.exe) ไม่ใช่ current_exe
 
 #[cfg(not(windows))]
-pub use mac::{lid_watch, lock_auto, startup};
+pub use mac::{ai_pids, lid_watch, lock_auto, startup};
 #[cfg(windows)]
 pub use win::{lock_auto, set_sleep_task, startup, task_exists};
 
@@ -183,11 +183,16 @@ mod mac {
         out("ioreg", &["-n", "Root", "-d1"]).contains("\"CGSSessionScreenIsLocked\"=Yes")
     }
 
-    /// CLI ที่เปิดอยู่ทั้งเครื่อง (_ai_running) — pgrep ชื่อตรง + บรรทัดคำสั่ง, ไม่นับตัวเอง
-    fn ai_running() -> bool {
+    /// CLI ที่เปิดอยู่ทั้งเครื่อง (_ai_running) — pgrep ชื่อตรง + บรรทัดคำสั่ง, ไม่นับตัวเอง, เรียงแบบ sort -u
+    /// ทดสอบ (debug): CCRM_TEST_AI_FILE = ไฟล์รายการ pid (ไม่มีไฟล์ = ไม่มี AI)
+    pub fn ai_pids() -> Vec<String> {
         #[cfg(debug_assertions)]
         if let Some(f) = std::env::var_os("CCRM_TEST_AI_FILE") {
-            return Path::new(&f).exists();
+            let mut v: Vec<String> = fs::read_to_string(&f).unwrap_or_default().split_whitespace().map(str::to_string).collect();
+            if v.is_empty() && Path::new(&f).exists() {
+                v.push("999999".into());
+            }
+            return v;
         }
         let me = std::process::id().to_string();
         let mut s = String::new();
@@ -195,7 +200,14 @@ mod mac {
             s.push_str(&out("pgrep", &["-x", n]));
         }
         s.push_str(&out("pgrep", &["-f", "(^|/)(codex|gemini|kimi)( |$)"]));
-        s.lines().map(str::trim).any(|l| !l.is_empty() && l != me)
+        let mut v: Vec<String> = s.lines().map(str::trim).filter(|l| !l.is_empty() && *l != me).map(str::to_string).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    fn ai_running() -> bool {
+        !ai_pids().is_empty()
     }
 
     fn now() -> u64 {

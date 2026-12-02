@@ -6,6 +6,7 @@ mod auto;
 mod ctx;
 mod list;
 mod proj;
+mod setup;
 mod update;
 mod vault;
 
@@ -83,6 +84,8 @@ fn main() {
             win::init();
             std::process::exit(proj::lock_projects(&ctx, &args[1..]));
         }
+        Some("lock-setup") => std::process::exit(setup::setup(&ctx)),
+        Some("lock-reset") => std::process::exit(setup::reset(&ctx)),
         Some("lock-cleanup") => {
             #[cfg(windows)]
             win::init();
@@ -104,7 +107,7 @@ fn main() {
 }
 
 // ---------------- ส่งต่อให้สคริปต์เดิม ----------------
-fn legacy_cmd(ctx: &Ctx) -> Command {
+pub(crate) fn legacy_cmd(ctx: &Ctx) -> Command {
     let l = ctx.legacy();
     if !l.is_file() {
         eprintln!("ไม่พบสคริปต์เดิม ({}) — ติดตั้งใหม่: {}", p2s(&l), if REL.is_some() { "ccrm update" } else { "ccrm update beta" });
@@ -302,7 +305,7 @@ fn ui(ctx: &Ctx) {
             &format!("{} ใหม่: เข้ารหัส session ทุกค่ายด้วยรหัสผ่าน + ล็อกอัตโนมัติตอน sleep", ic.lock.trim()),
         );
         if ch.starts_with("setup") {
-            delegate(ctx, &["lock-setup".to_string()]);
+            std::process::exit(setup::setup(ctx));
         }
         if ch.starts_with("never") {
             let f = ctx.nag_off_file();

@@ -174,6 +174,11 @@ pub(crate) mod mac {
 
     // ---------------- ลิงก์ของค่ายอื่น (ไม่ adopt — แค่ซ่อม symlink) ----------------
     pub(crate) fn vault_links(ctx: &Ctx) {
+        vault_links_adopt(ctx, false)
+    }
+
+    /// _vault_links [adopt] — adopt = ย้ายของที่ยังอยู่ข้างนอกเข้าวอลต์ด้วย (ตอน setup)
+    pub(crate) fn vault_links_adopt(ctx: &Ctx, adopt: bool) {
         let mp = ctx.vault_mp();
         for (name, inner) in LINKS {
             let src = ctx.home.join(name);
@@ -196,6 +201,10 @@ pub(crate) mod mac {
                         }
                     } else {
                         println!("  ! มีทั้ง ~/{} และในวอลต์ ไม่แตะ — รวมเองแล้วรัน ccrm lock-setup ใหม่", name);
+                        continue;
+                    }
+                } else if adopt {
+                    if !crate::setup::adopt(ctx, &src, &dst, false) {
                         continue;
                     }
                 } else {
@@ -277,9 +286,16 @@ pub(crate) mod mac {
 
     // ---------------- ปลดล็อก ----------------
     pub(crate) fn attach(ctx: &Ctx) -> bool {
-        let mp = ctx.vault_mp();
+        attach_at(ctx, &ctx.vault_mp(), String::new())
+    }
+
+    /// _vault_attach mp [pw] — มีรหัสมาให้ = ลองรหัสนั้นก่อน ผิดค่อยถามใหม่
+    pub(crate) fn attach_at(ctx: &Ctx, mp: &Path, pw0: String) -> bool {
+        let mut pw = pw0;
         for i in 1..=3 {
-            let pw = read_pw("🔒 รหัสผ่านวอลต์: ");
+            if pw.is_empty() {
+                pw = read_pw("🔒 รหัสผ่านวอลต์: ");
+            }
             if pw.is_empty() {
                 return false;
             }
@@ -288,7 +304,7 @@ pub(crate) mod mac {
                 .arg("attach")
                 .arg(img(ctx))
                 .args(["-stdinpass", "-mountpoint"])
-                .arg(&mp)
+                .arg(mp)
                 .args(["-nobrowse", "-quiet"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -296,7 +312,7 @@ pub(crate) mod mac {
                 .spawn()
                 .and_then(|mut c| {
                     if let Some(mut si) = c.stdin.take() {
-                        let mut b = pw.into_bytes();
+                        let mut b = pw.clone().into_bytes();
                         b.push(0);
                         let _ = si.write_all(&b);
                     }
@@ -308,6 +324,7 @@ pub(crate) mod mac {
                 return true;
             }
             println!("รหัสไม่ถูก ลองใหม่ ({}/3)", i);
+            pw.clear();
         }
         false
     }

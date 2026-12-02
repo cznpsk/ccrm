@@ -76,7 +76,7 @@ fn ts() -> String {
 
 // =====================================================================
 #[cfg(not(windows))]
-mod mac {
+pub(crate) mod mac {
     use super::{item_of, pick_numbers, ts};
     use crate::ctx::{p2s, Ctx};
     use crate::list;
