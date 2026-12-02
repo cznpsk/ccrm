@@ -1572,6 +1572,232 @@ function Invoke-ProjectBatch($nums, $sel, $states, [string]$vl) {
 }
 
 # Ctrl-E: $target = path จากแถว (ไฟล์แชท / โฟลเดอร์ kimi) $tagField = ช่อง tag (มีไอคอนปน)
+# ---- แชทที่ทำงานแค่ใน ~ : ย้ายเฉพาะไฟล์ที่แชทสร้าง/แก้ (เหมือนตัว Rust homefiles.rs) ----
+# claude: tool_use Write/Edit/MultiEdit/NotebookEdit · codex: หัว apply_patch (*** Add/Update File:, *** Move to:) cwd จาก turn_context
+function Get-HfStrings($v) {
+  if ($null -eq $v) { return }
+  if ($v -is [string]) { $v; return }
+  if ($v -is [System.Collections.IEnumerable]) { foreach ($x in $v) { Get-HfStrings $x }; return }
+  if ($v -is [pscustomobject]) { foreach ($pr in $v.PSObject.Properties) { Get-HfStrings $pr.Value } }
+}
+function Get-HfPatchPaths([string]$s) {
+  if ($s.IndexOf('*** ') -lt 0) { return }
+  $re = '(?m)^\*\*\* (?:(?:Add|Update) File|Move to): (.+?)\r?$'
+  $m = [regex]::Matches($s, $re)
+  if ($m.Count -eq 0) {
+    $u = $s -replace '\\n', "`n" -replace '\\"', '"' -replace '\\\\', '\'
+    $m = [regex]::Matches($u, $re)
+  }
+  foreach ($x in $m) { $x.Groups[1].Value.Trim() }
+}
+function Resolve-HfPath([string]$raw, [string]$cwd) {
+  $raw = $raw.Trim().Trim('"'); if (-not $raw) { return $null }
+  $raw = $raw -replace '/', '\'
+  if ($raw.StartsWith('~\')) { $raw = Join-Path $HOME $raw.Substring(2) }
+  elseif (-not ([System.IO.Path]::IsPathRooted($raw) -and $raw -match '^[A-Za-z]:\\|^\\\\')) { $raw = Join-Path ($(if ($cwd) { $cwd } else { $HOME })) $raw }
+  try { return [System.IO.Path]::GetFullPath($raw) } catch { return $null }
+}
+function Get-HfRaw([string]$tag, [string]$f) {
+  $out = New-Object System.Collections.Generic.List[string]
+  $seen = @{}
+  $cwd = ''
+  $add = { param($p) if ($p -and -not $seen.ContainsKey($p.ToLower())) { $seen[$p.ToLower()] = 1; $out.Add($p) } }
+  foreach ($line in [System.IO.File]::ReadLines($f)) {
+    if ($tag -eq 'claude') {
+      if ($line -notmatch '"name":\s*"(Write|Edit|MultiEdit|NotebookEdit)"') { continue }
+      try { $v = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+      $c = [string]$v.cwd
+      foreach ($x in @($v.message.content)) {
+        if ($x.type -ne 'tool_use' -or @('Write', 'Edit', 'MultiEdit', 'NotebookEdit') -notcontains $x.name) { continue }
+        $fp = if ($x.input.file_path) { [string]$x.input.file_path } else { [string]$x.input.notebook_path }
+        & $add (Resolve-HfPath $fp $c)
+      }
+    } elseif ($tag -eq 'codex') {
+      $isCtx = $line -match '"(turn_context|session_meta)"'
+      if (-not $isCtx -and $line.IndexOf('*** ') -lt 0) { continue }
+      try { $v = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+      if ($v.type -eq 'turn_context' -or $v.type -eq 'session_meta') { if ($v.payload.cwd) { $cwd = [string]$v.payload.cwd }; continue }
+      if ($v.type -ne 'response_item' -or @('function_call', 'custom_tool_call', 'local_shell_call') -notcontains $v.payload.type) { continue }
+      $ss = @(Get-HfStrings $v.payload.input) + @(Get-HfStrings $v.payload.arguments) + @(Get-HfStrings $v.payload.action)
+      $wd = $cwd
+      if ($v.payload.arguments -is [string]) {
+        try { $a = $v.payload.arguments | ConvertFrom-Json -ErrorAction Stop; if ($a.workdir) { $wd = [string]$a.workdir }; $ss += @(Get-HfStrings $a) } catch {}
+      }
+      foreach ($s in $ss) { foreach ($pp in @(Get-HfPatchPaths $s)) { & $add (Resolve-HfPath $pp $wd) } }
+    } else { break }
+  }
+  return $out
+}
+$hfStd = @('Desktop', 'Documents', 'Downloads', 'Pictures', 'Music', 'Videos', 'OneDrive', 'Favorites', 'Links', 'Saved Games', 'Contacts', 'Searches', '3D Objects')
+$hfNever = @('AppData', 'bin', 'scoop', 'go', 'node_modules')
+function Test-HfHasMarker([string]$d) { foreach ($m in $projMarkers) { if (Test-Path -LiteralPath (Join-Path $d $m)) { return $true } }; return $false }
+# ไฟล์ที่แชทสร้าง/แก้ใต้ ~ → @{ Items = @(@{Kind;Path;Files}); Cfg; In; Out; Gone }
+function Find-HomeFiles([string]$tag, [string]$f, [string]$vl) {
+  $r = @{ Items = @(); Cfg = 0; In = 0; Out = 0; Gone = 0 }
+  $h = $HOME.TrimEnd('\'); $groups = [ordered]@{}; $loose = @()
+  foreach ($p in (Get-HfRaw $tag $f)) {
+    if (-not $p.StartsWith($h + '\', [StringComparison]::OrdinalIgnoreCase)) { $r.Out++; continue }
+    $parts = @($p.Substring($h.Length + 1).Split('\') | Where-Object { $_ })
+    if ($parts.Count -eq 0) { continue }
+    $first = $parts[0]
+    if ($first.StartsWith('.') -or ($hfNever | Where-Object { $_ -ieq $first })) { $r.Cfg++; continue }
+    $it = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+    if (-not $it) { $r.Gone++; continue }
+    if ($it.PSIsContainer -and -not $it.LinkType) { continue }
+    $inV = $false
+    if ($it.LinkType) { $inV = $true }
+    else {
+      # โฟลเดอร์แม่ตัวไหนเป็น junction เข้าวอลต์
+      $cur = Split-Path $p -Parent
+      while ($cur -and $cur.Length -gt $h.Length) {
+        $ci = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+        if ($ci -and $ci.LinkType -and ([string]@($ci.Target)[0]) -like ($vl + ':\*')) { $inV = $true; break }
+        $cur = Split-Path $cur -Parent
+      }
+    }
+    if ($inV) { $r.In++; continue }
+    $isStd = [bool]($hfStd | Where-Object { $_ -ieq $first })
+    if ($parts.Count -eq 1 -or ($isStd -and $parts.Count -eq 2)) { $loose += $p; continue }
+    $br = if ($isStd) { Join-Path (Join-Path $h $first) $parts[1] } else { Join-Path $h $first }
+    $key = $br.ToLower()
+    if (-not $groups.Contains($key)) { $groups[$key] = @{ Br = $br; Files = @() } }
+    $groups[$key].Files += $p
+  }
+  foreach ($g in $groups.Values) {
+    $br = $g.Br; $lca = Split-Path $g.Files[0] -Parent
+    foreach ($x in $g.Files) {
+      while (-not $x.StartsWith($lca + '\', [StringComparison]::OrdinalIgnoreCase) -and $lca -ine $br -and $lca.StartsWith($br, [StringComparison]::OrdinalIgnoreCase)) { $lca = Split-Path $lca -Parent }
+    }
+    if (-not ($lca -ieq $br -or $lca.StartsWith($br + '\', [StringComparison]::OrdinalIgnoreCase))) { $lca = $br }
+    $pick = $lca; $cur = $lca
+    while ($true) {
+      if (Test-HfHasMarker $cur) { $pick = $cur; break }
+      if ($cur -ieq $br) { break }
+      $cur = Split-Path $cur -Parent
+      if (-not ($cur -ieq $br -or $cur.StartsWith($br + '\', [StringComparison]::OrdinalIgnoreCase))) { break }
+    }
+    $r.Items += , @{ Kind = 'D'; Path = $pick; Files = @($g.Files) }
+  }
+  foreach ($x in $loose) { $r.Items += , @{ Kind = 'F'; Path = $x; Files = @($x) } }
+  return $r
+}
+function Get-HfDst([string]$p, [string]$vl) {
+  $d = $vl + ':\home-files\' + $p.Substring($HOME.TrimEnd('\').Length + 1)
+  if (-not (Test-Path -LiteralPath $d)) { return $d }
+  $dir = Split-Path $d -Parent; $leaf = Split-Path $d -Leaf
+  $ext = [System.IO.Path]::GetExtension($leaf); $stem = [System.IO.Path]::GetFileNameWithoutExtension($leaf); $k = 2
+  while ($true) { $c = Join-Path $dir ("$stem-$k$ext"); if (-not (Test-Path -LiteralPath $c)) { return $c }; $k++ }
+}
+function Test-HfSame([string]$a, [string]$b) {
+  try {
+    if ((Get-Item -LiteralPath $a).Length -ne (Get-Item -LiteralPath $b).Length) { return $false }
+    return ((Get-FileHash -LiteralPath $a -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $b -Algorithm SHA256).Hash)
+  } catch { return $false }
+}
+# คืน 0 = ล้ม · 1 = ย้ายแล้วมีลิงก์ · 2 = ย้ายแล้วไม่มีลิงก์ (เครื่องไม่ยอมให้สร้าง symlink)
+function Invoke-HfFileIn([string]$p, [string]$vl, [string]$ts) {
+  try { $fs = [System.IO.File]::Open($p, 'Open', 'Read', 'None'); $fs.Close() }
+  catch { Say "$cR× $(Show-P $p) — มีโปรแกรมเปิดไฟล์นี้อยู่ ปิดก่อนแล้วลองใหม่$c0"; return 0 }
+  $dst = Get-HfDst $p $vl
+  New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
+  try { Copy-Item -LiteralPath $p -Destination $dst -Force -ErrorAction Stop } catch {}
+  if (-not (Test-HfSame $p $dst)) { Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue; Say "$cR✗ $(Show-P $p) — คัดลอกไม่ครบ ของเดิมไม่ถูกแตะ$c0"; return 0 }
+  $bk = Join-Path (Join-Path $plainBackup "home-files.$ts") $p.Substring($HOME.TrimEnd('\').Length + 1)
+  New-Item -ItemType Directory -Force -Path (Split-Path $bk -Parent) | Out-Null
+  try { Move-Item -LiteralPath $p -Destination $bk -ErrorAction Stop }
+  catch { Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue; Say "$cR✗ $(Show-P $p) — ย้ายของเดิมไปสำรองไม่ได้ ของเดิมไม่ถูกแตะ$c0"; return 0 }
+  $linked = $true
+  try { New-Item -ItemType SymbolicLink -Path $p -Target $dst -ErrorAction Stop | Out-Null } catch { $linked = $false }
+  $pl = Get-ProjListFile
+  New-Item -ItemType Directory -Force -Path (Split-Path $pl -Parent) | Out-Null
+  [System.IO.File]::AppendAllText((Join-Path (Split-Path $pl -Parent) 'home-files.tsv'), $p + "`t" + $dst + "`r`n")
+  if ($linked) { Say "$cG✓ $(Show-P $p) → $dst$c0"; return 1 }
+  Say "$cG✓ $(Show-P $p) ย้ายแล้ว — อยู่ที่ $dst (ที่เดิมไม่มีลิงก์)$c0"; return 2
+}
+function Invoke-HomeFlow([string]$tag, [string]$ref, [string]$vl) {
+  Say ''
+  Say "📂 แชทนี้ทำงานแค่ใน ~ ($HOME)"
+  Say "${cD}~ ทั้งก้อนย้ายไม่ได้ — กำลังหาไฟล์ที่แชทนี้สร้าง/แก้ ...$c0"
+  $fd = Find-HomeFiles $tag $ref $vl
+  $items = @(); $sIn = $fd.In
+  foreach ($x in $fd.Items) {
+    if ($x.Kind -eq 'D') {
+      switch (Get-ProjState $x.Path $vl) {
+        'ok' { $items += , $x }
+        { $_ -eq 'in' -or $_ -eq 'out' } { $sIn += @($x.Files).Count }
+        'deny' { foreach ($ff in $x.Files) { $items += , @{ Kind = 'F'; Path = $ff; Files = @($ff) } } }
+      }
+    } else { $items += , $x }
+  }
+  $skips = @()
+  if ($fd.Cfg -gt 0) { $skips += "$($fd.Cfg) ไฟล์ตั้งค่า/ซ่อน (~\.xxx, AppData)" }
+  if ($sIn -gt 0) { $skips += "$sIn อยู่ในวอลต์แล้ว" }
+  if ($fd.Out -gt 0) { $skips += "$($fd.Out) อยู่นอก ~" }
+  if ($fd.Gone -gt 0) { $skips += "$($fd.Gone) ไม่มีแล้ว" }
+  Say ''
+  if ($items.Count -eq 0) {
+    Say 'ไม่เจอไฟล์ที่แชทนี้สร้าง/แก้ไว้ใต้ ~ ที่ย้ายได้ — ไม่ได้แตะอะไร'
+    if ($skips.Count) { Say "${cD}ข้าม: $($skips -join ' · ')$c0" }
+    Say "   ${cD}แชทใหม่: cd เข้าโฟลเดอร์โปรเจกต์ก่อน แล้วค่อยเริ่มแชท — ย้ายทั้งโฟลเดอร์ได้$c0"
+    return
+  }
+  Say "${cB}ไฟล์ที่แชทนี้สร้าง/แก้ไว้ใต้ ~$c0"
+  Say ''
+  $tot = [long]0; $n = $items.Count
+  for ($k = 1; $k -le $n; $k++) {
+    $x = $items[$k - 1]
+    if ($x.Kind -eq 'D') {
+      $b = [long](Get-TreeSig $x.Path).Split(' ')[1]; $tot += $b
+      Say " $cB$k.$c0 📁 $(Show-P $x.Path)   ${cD}ทั้งโฟลเดอร์ · $(Format-Size $b)B · แชทแก้ $(@($x.Files).Count) ไฟล์$c0"
+    } else {
+      $b = [long](Get-Item -LiteralPath $x.Path -Force).Length; $tot += $b
+      Say " $cB$k.$c0 📄 $(Show-P $x.Path)   ${cD}$(Format-Size $b)B$c0"
+    }
+  }
+  if ($skips.Count) { Say " ${cD}ข้าม: $($skips -join ' · ')$c0" }
+  Say ''
+  Say '  ผลลัพธ์:'
+  Say '   • 📁 ย้ายทั้งโฟลเดอร์ — ที่เดิมกลายเป็น junction ชี้เข้าวอลต์ path เดิมใช้ได้เหมือนเดิม'
+  Say "   • 📄 ย้ายไป ${vl}:\home-files\… — ที่เดิมเป็นลิงก์ถ้าเครื่องยอม (แอดมิน/Developer Mode)"
+  Say '     ไม่งั้นที่เดิมจะไม่มีไฟล์ — เปิดแชทเดิมต่อ ต้องบอก AI ที่อยู่ใหม่เอง'
+  Say '   • ตอนล็อก เปิดไฟล์พวกนี้ไม่ได้ (Explorer / VS Code / AI ทุกตัว)'
+  Say "   • ของเดิมเก็บสำรองไว้ใน ~\.ccrm-plain-backup (ไม่เข้ารหัส) จนกว่าจะสั่ง ccrm lock-cleanup"
+  $ans = (Ask-Line 'เลือก: Enter = ทั้งหมด · เลข เช่น 1,3 · 1-2 · n = ยกเลิก: ').Trim()
+  $nums = @()
+  if (-not $ans -or $ans -match '^(a|all|ทั้งหมด)$') { $nums = @(1..$n) }
+  elseif ($ans -match '^(n|no|q)$') { Say 'ยกเลิก — ไม่ได้แตะอะไร'; return }
+  else {
+    foreach ($tok in (($ans -replace ',', ' ').Trim() -split '\s+')) {
+      if ($tok -match '^(\d+)-(\d+)$') { for ($k = [int]$matches[1]; $k -le [int]$matches[2]; $k++) { $nums += $k } }
+      elseif ($tok -match '^\d+$') { $nums += [int]$tok }
+      else { Say "ไม่เข้าใจ `"$tok`" — ยกเลิก ไม่ได้แตะอะไร"; return }
+    }
+    foreach ($k in $nums) { if ($k -lt 1 -or $k -gt $n) { Say "ไม่มีเลข $k — ยกเลิก ไม่ได้แตะอะไร"; return } }
+    $nums = @($nums | Select-Object -Unique)
+  }
+  $free = (New-Object System.IO.DriveInfo $vl).AvailableFreeSpace
+  if ($tot + 512MB -gt $free) { Say "$cR× ที่ว่างในวอลต์ไม่พอ: ต้องใช้ $(Format-Size $tot)B แต่ว่าง $(Format-Size $free)B (ต้องเหลือเผื่อ 512 MB)$c0"; return }
+  if (-not (Ask-Yes "ย้าย $($nums.Count) รายการเข้าวอลต์เลยไหม? พิมพ์ y แล้วกด Enter (กด Enter เฉยๆ = ยกเลิก): ")) { Say 'ยกเลิก — ไม่ได้แตะอะไร'; return }
+  $ts = Get-Date -Format 'yyyyMMdd-HHmmss'; $done = 0; $noLink = 0
+  foreach ($k in $nums) {
+    $x = $items[$k - 1]
+    Say ''
+    if ($x.Kind -eq 'D') {
+      Say "$cB$(Show-P $x.Path)$c0"
+      if ((Get-ProjState $x.Path $vl) -eq 'ok' -and (Invoke-ProjectIn $x.Path $vl 'go')) { $done++ }
+    } else {
+      $rc = Invoke-HfFileIn $x.Path $vl $ts
+      if ($rc -gt 0) { $done++ }; if ($rc -eq 2) { $noLink++ }
+    }
+  }
+  Say ''
+  if ($done -eq $nums.Count) { Say "$cG✓ เสร็จครบ $done รายการ$c0" } else { Say "$cY! สำเร็จ $done จาก $($nums.Count) รายการ (ดูข้อความข้างบน)$c0" }
+  if ($noLink -gt 0) {
+    Say "$cY! $noLink ไฟล์ไม่มีลิงก์ที่เดิม (เครื่องไม่ยอมให้สร้าง symlink) — เปิดจาก ${vl}:\home-files แทน$c0"
+    Say "   ${cD}อยากให้มีลิงก์: เปิด Settings → System → For developers → Developer Mode$c0"
+  }
+}
+
 function Invoke-ProjectMove([string]$target, [string]$tagField) {
   $tag = ($tagField -replace '[^a-z]', '')
   $ref = if ($tag -eq 'kimi') { Join-Path $target 'state.json' } else { $target }
@@ -1579,13 +1805,7 @@ function Invoke-ProjectMove([string]$target, [string]$tagField) {
   if (-not (Test-VaultConfigured) -or -not $vl) { Say 'ต้องตั้งค่าล็อกและปลดล็อกอยู่ก่อน (ccrm lock-setup / ccrm unlock)'; return }
   Say "${cD}กำลังดูว่าแชทนี้ทำงานในโฟลเดอร์ไหนบ้าง ...$c0"
   $list = @(Get-SessionCwds ([pscustomobject]@{ Tag = $tag; RefPath = $ref }) | Select-Object -First 6)
-  if ($list.Count -eq 0) {
-    Say ''
-    Say "📂 แชทนี้ทำงานแค่ใน ~ ($HOME)"
-    Say "$cR× ย้ายไม่ได้ — ~ คือโฟลเดอร์ผู้ใช้ทั้งก้อน$c0"
-    Say "   ${cD}ทางแก้: cd เข้าโฟลเดอร์โปรเจกต์ก่อน แล้วค่อยเริ่มแชทใหม่ — แชทนั้นจะย้ายได้$c0"
-    return
-  }
+  if ($list.Count -eq 0) { Invoke-HomeFlow $tag $ref $vl; return }
   Say ''
   Say "${cB}โฟลเดอร์ที่แชทนี้ใช้ทำงาน$c0"
   Say ''
