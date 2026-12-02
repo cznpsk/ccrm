@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-// release build: CI ตั้ง CCRM_REL=57 → หัวรายการโชว์ v57 + เช็คอัปเดตจาก releases/latest/VERSION · beta ไม่ตั้ง
+// release build: CI ตั้ง CCRM_REL=60 (build) + CCRM_VER=v1.60 → หัวรายการโชว์ v1.60 + เช็คอัปเดตจาก releases/latest/VERSION · beta ไม่ตั้ง
 const REL: Option<&str> = option_env!("CCRM_REL");
 const VER: &str = match option_env!("CCRM_VER") {
     Some(v) => v,
@@ -37,7 +37,10 @@ fn main() {
         Some("--hdr") => hdr(&ctx, args.get(1).map(String::as_str).unwrap_or("")),
         Some("--tab") => tab(&ctx, &args[1..]),
         Some("--delete") => delete(args.get(1).map(String::as_str).unwrap_or("")),
-        Some("--version") | Some("-V") => println!("ccrm {}", VER),
+        Some("--version") | Some("-V") => match REL {
+            Some(b) => println!("ccrm {} (build {})", VER, b),
+            None => println!("ccrm {}", VER),
+        },
         // phase 2: ล็อก/ปลดล็อกเป็น Rust แล้ว (mac: lock --auto จาก sleepwatcher · Windows: -Auto จาก task)
         Some("lock") => {
             #[cfg(windows)]

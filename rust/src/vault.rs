@@ -811,7 +811,7 @@ if ($repair) { try { [System.IO.File]::WriteAllText($marker, '1') } catch {} }
         let script = format!("$ProgressPreference = 'SilentlyContinue'\n{}", script);
         let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &b64(&utf16)]);
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-EncodedCommand", &b64(&utf16)]);
         // สคริปต์พวกนี้ไม่อ่าน input — ห้ามรับ stdin ต่อจาก ccrm (stdin ที่เป็น pipe ทำ powershell ค้างรอ EOF)
         c.stdin(Stdio::null());
         if quiet {

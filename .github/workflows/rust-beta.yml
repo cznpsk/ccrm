@@ -27,7 +27,12 @@ jobs:
         run: |
           # rel-v57 = ตัว release หลัก (หัวรายการ v57 + เช็คอัปเดตจาก releases/latest) · beta-* ไม่ตั้ง
           if [[ "$GITHUB_REF_NAME" == rel-v* ]]; then
-            export CCRM_REL="${GITHUB_REF_NAME#rel-v}" CCRM_VER="${GITHUB_REF_NAME#rel-}"
+            # rel-v60 → build 60, แสดง v1.60 (VERSION ยังเป็นเลข build ล้วน)
+            export CCRM_REL="${GITHUB_REF_NAME#rel-v}"
+            export CCRM_VER="v1.${CCRM_REL}"
+          elif [[ "$GITHUB_REF_NAME" == beta-* ]]; then
+            # beta-1.61 → v1.61-beta (beta-0.6.x เดิม → v0.6.x-beta)
+            export CCRM_VER="v${GITHUB_REF_NAME#beta-}-beta"
           fi
           cargo build --release --locked --target ${{ matrix.target }}
       - name: rename

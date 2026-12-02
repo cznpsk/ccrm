@@ -1765,7 +1765,8 @@ if ($PreviewLine) {
   exit 0
 }
 
-$ver = 59
+# build number (VERSION/อัปเดตเทียบเลขนี้) · แสดงผลเป็น v1.<build>
+$ver = 60
 $verCache = Join-Path $env:LOCALAPPDATA 'ccrm-latest'
 # เช็คเวอร์ชันใหม่ทุกครั้งที่เปิด (รอไม่เกิน 3 วิ) — เน็ตหลุดใช้ค่าล่าสุดที่จำไว้
 $latest = $null
@@ -1780,11 +1781,11 @@ try {
 }
 $updateNote = ''
 $ln = 0
-if ([int]::TryParse($latest, [ref]$ln) -and $ln -gt $ver) { $updateNote = "  |  v$latest มาแล้ว" }
+if ([int]::TryParse($latest, [ref]$ln) -and $ln -gt $ver) { $updateNote = "  |  v1.$latest มาแล้ว" }
 
 # มีเวอร์ชันใหม่ — ถามก่อนใช้งาน (ก่อนถามรหัสปลดล็อกด้วย) ลูกศรขึ้นลง + Enter, Esc = ข้าม
 if ($updateNote -and (Get-Command fzf -ErrorAction SilentlyContinue)) {
-  $choice = Repair-FzfOut (@("update`tอัพเดทเป็น v$latest เลย", "skip`tข้ามไปก่อน (ใช้ v$ver ต่อ)") | fzf --delimiter "`t" --with-nth 2.. --header "⬆ มีเวอร์ชันใหม่ของ ccrm" --no-multi --reverse --no-info --height ~6 --prompt 'เลือก> ')
+  $choice = Repair-FzfOut (@("update`tอัพเดทเป็น v1.$latest เลย", "skip`tข้ามไปก่อน (ใช้ v1.$ver ต่อ)") | fzf --delimiter "`t" --with-nth 2.. --header "⬆ มีเวอร์ชันใหม่ของ ccrm" --no-multi --reverse --no-info --height ~6 --prompt 'เลือก> ')
 Enable-ConsoleVt
   if ($choice -like 'update*') {
     $u = 'https://github.com/cznpsk/ccrm/releases/latest/download/install.ps1?ts=' + [DateTimeOffset]::Now.ToUnixTimeSeconds()
@@ -1833,7 +1834,7 @@ $psBase = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + $scriptPath 
 # หัว 2 บรรทัด — บรรทัดเดียวยาวเกินช่องรายการ Ctrl-L ตกขอบมองไม่เห็น
 $h2 = if ($lockNote) { 'Enter=resume  Ctrl-E=ย้ายโปรเจกต์เข้า/ออกวอลต์ ' + $icDir.Trim() + '  Tab=ลบ (กด 2 ครั้ง)  Ctrl-A=รีเฟรช  Esc=ยกเลิก' } else { 'Enter=resume  Tab=เลือกลบ (กด Tab อีกครั้งยืนยัน)  Ctrl-A=รีเฟรช  Esc=ยกเลิก' }
 if ($lockNote -and -not $UseEmoji) { $h2 += '   ' + $icLock.Trim() + '=แชทในวอลต์ ' + $icDir.Trim() + '=โฟลเดอร์ในวอลต์' }
-$header = "รวม $($rows.Count) sessions  |  ccrm v$ver$lockNote  |  Ctrl-N=Claude ใหม่  Ctrl-X=Codex ใหม่$updateNote`n$h2"
+$header = "รวม $($rows.Count) sessions  |  ccrm v1.$ver$lockNote  |  Ctrl-N=Claude ใหม่  Ctrl-X=Codex ใหม่$updateNote`n$h2"
 # 📂 โฟลเดอร์ของแถวที่เลือก — โชว์ที่ prompt (Mac โชว์เป็นบรรทัดที่ 3 ของหัว)
 # fzf บน Windows รัน transform ผ่าน cmd ธรรมดา: echo ทิ้ง CR (␍) ท้ายบรรทัด และไม่มี !VAR! ให้ใช้ — set /p พิมพ์โดยไม่ขึ้นบรรทัด
 # PS 5.1 ไม่ escape " ใน argument ที่ส่งให้ native — ต้องเขียน \" เอง

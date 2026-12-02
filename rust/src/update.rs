@@ -149,11 +149,11 @@ pub fn check(ctx: &Ctx) -> String {
         if latest <= cur {
             return String::new();
         }
-        let ch = crate::pick(&[&format!("up\tอัพเดทเป็น v{} เลย", latest), &format!("skip\tข้ามไปก่อน (ใช้ v{} ต่อ)", cur)], "⬆ มีเวอร์ชันใหม่ของ ccrm");
+        let ch = crate::pick(&[&format!("up\tอัพเดทเป็น v1.{} เลย", latest), &format!("skip\tข้ามไปก่อน (ใช้ v1.{} ต่อ)", cur)], "⬆ มีเวอร์ชันใหม่ของ ccrm");
         if ch.starts_with("up") {
             relaunch_after(ctx, "");
         }
-        return if cfg!(windows) { format!("  |  v{} มาแล้ว", latest) } else { format!("  |  ⬆ v{} มาแล้ว", latest) };
+        return if cfg!(windows) { format!("  |  v1.{} มาแล้ว", latest) } else { format!("  |  ⬆ v1.{} มาแล้ว", latest) };
     }
     let Some(tag) = latest(ctx) else { return String::new() };
     if nums(&tag) <= nums(env!("CARGO_PKG_VERSION")) {

@@ -115,4 +115,4 @@ if [[ "$os" == "Darwin" && ! -d "$HOME/Library/Application Support/.ws.sparsebun
 fi
 
 echo ""
-echo "ติดตั้งเสร็จ v$(grep -m1 '^ver=' "$script_dest" | cut -d= -f2)${tag:+ + $tag} — พิมพ์ ccrm เพื่อใช้งาน"
+echo "ติดตั้งเสร็จ v1.$(grep -m1 '^ver=' "$script_dest" | cut -d= -f2)${tag:+ + $tag} — พิมพ์ ccrm เพื่อใช้งาน"

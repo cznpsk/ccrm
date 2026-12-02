@@ -10,7 +10,8 @@
 #   ไม่มี resume-by-id ตรงๆ เลยใช้ --session-file แทน (ต้อง cd เข้า project เดิมก่อนเสมอ)
 set -uo pipefail
 
-ver=59
+# build number (VERSION/อัปเดตเทียบเลขนี้) · แสดงผลเป็น v1.<build>
+ver=60
 raw="https://github.com/cznpsk/ccrm/releases/latest/download"
 
 if [[ "${1:-}" == "update" ]]; then
@@ -1319,11 +1320,11 @@ mkdir -p "$HOME/.cache"
 latest=$(curl -fsSL --max-time 3 "$raw/VERSION?ts=$(date +%s)" 2>/dev/null | tr -d '[:space:]')
 if [[ "$latest" =~ ^[0-9]+$ ]]; then echo "$latest" > "$ver_cache"; else latest=$(cat "$ver_cache" 2>/dev/null | tr -d '[:space:]'); fi
 update_note=""
-[[ "$latest" =~ ^[0-9]+$ ]] && (( latest > ver )) && update_note="  |  ⬆ v$latest มาแล้ว"
+[[ "$latest" =~ ^[0-9]+$ ]] && (( latest > ver )) && update_note="  |  ⬆ v1.$latest มาแล้ว"
 
 # มีเวอร์ชันใหม่ — ถามก่อนใช้งาน (ก่อนถามรหัสปลดล็อกด้วย) ลูกศรขึ้นลง + Enter, Esc = ข้าม
 if [[ -n "$update_note" ]]; then
-  choice=$(printf 'อัพเดทเป็น v%s เลย\nข้ามไปก่อน (ใช้ v%s ต่อ)\n' "$latest" "$ver" \
+  choice=$(printf 'อัพเดทเป็น v1.%s เลย\nข้ามไปก่อน (ใช้ v1.%s ต่อ)\n' "$latest" "$ver" \
     | fzf --header="⬆ มีเวอร์ชันใหม่ของ ccrm" --no-multi --reverse --no-info --height=~6 --prompt='เลือก> ')
   if [[ "$choice" == อัพเดท* ]]; then
     curl -fsSL "$raw/install.sh?ts=$(date +%s)" | bash
@@ -1357,7 +1358,7 @@ fi
 reload_cmd="$0 --list ${1:-}"
 # หัว 2 บรรทัด — บรรทัดเดียวยาวเกินช่องรายการ (พรีวิวกินครึ่งจอ) Ctrl-L ตกขอบมองไม่เห็น
 # ส่งผ่าน env ให้ transform-header (sh -c) ไม่ต้องหนีอักขระ
-export CCRM_H1="ccrm v$ver$lock_note  |  Ctrl-N=Claude ใหม่  Ctrl-X=Codex ใหม่$update_note"
+export CCRM_H1="ccrm v1.$ver$lock_note  |  Ctrl-N=Claude ใหม่  Ctrl-X=Codex ใหม่$update_note"
 export CCRM_H2="Enter=resume  Tab=เลือกลบ (กด Tab อีกครั้งยืนยัน)  Ctrl-A=รีเฟรช  Esc=ยกเลิก"
 [[ -n "$lock_note" ]] && CCRM_H2="Enter=resume  Ctrl-E=ย้ายโปรเจกต์เข้า/ออกวอลต์ 📁  Tab=ลบ (กด 2 ครั้ง)  Ctrl-A=รีเฟรช  Esc=ยกเลิก"
 

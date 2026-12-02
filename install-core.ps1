@@ -126,4 +126,4 @@ $verLine = Select-String -LiteralPath (Join-Path $binDir 'ccrm-core.ps1') -Patte
 $installedVer = if ($verLine) { $verLine.Matches[0].Groups[1].Value } else { '?' }
 Write-Host ''
 $betaNote = if ($betaTag -and (Test-Path -LiteralPath $exe)) { " + $betaTag" } else { $rustNote }
-Write-Host "ติดตั้งเสร็จ v$installedVer$betaNote — เปิด terminal ใหม่แล้วพิมพ์ ccrm"
+Write-Host "ติดตั้งเสร็จ v1.$installedVer$betaNote — เปิด terminal ใหม่แล้วพิมพ์ ccrm"
