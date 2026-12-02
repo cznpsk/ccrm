@@ -5,9 +5,9 @@
 // งาน setup/reset/cleanup/auto/lid-watch/ย้ายโปรเจกต์ ยังอยู่ที่สคริปต์เดิม
 
 #[cfg(not(windows))]
-pub use mac::{heal_lid_plist, lock, status, unlock};
+pub use mac::{clear_history, heal_lid_plist, lock, status, unlock};
 #[cfg(windows)]
-pub use win::{lock, status, unlock};
+pub use win::{lock, protect_vault_dirs, run_ps, status, unlock};
 
 #[cfg(not(windows))]
 mod mac {
@@ -209,7 +209,7 @@ mod mac {
     }
 
     // ---------------- ประวัติคำสั่ง ----------------
-    fn clear_history(ctx: &Ctx) {
+    pub fn clear_history(ctx: &Ctx) {
         for f in [".zsh_history", ".bash_history", ".python_history", ".node_repl_history", ".mysql_history", ".mariadb_history", ".psql_history", ".sqlite_history", ".lesshst"] {
             let p = ctx.home.join(f);
             if p.is_file() {
@@ -788,10 +788,19 @@ if ($repair) { try { [System.IO.File]::WriteAllText($marker, '1') } catch {} }
         s
     }
 
-    fn protect_vault_dirs(l: char) {
-        let script = format!("$letter = '{}'\n{}", l, PROTECT_PS);
+    /// รันสคริปต์ PowerShell ฝังในตัวผ่าน -EncodedCommand (ไม่ต้องหนีอักขระ ไม่ต้องเขียนไฟล์) — คืน exit code
+    pub fn run_ps(script: &str, quiet: bool) -> i32 {
         let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        let _ = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &b64(&utf16)]).status();
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &b64(&utf16)]);
+        if quiet {
+            c.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        c.status().ok().and_then(|s| s.code()).unwrap_or(1)
+    }
+
+    pub fn protect_vault_dirs(l: char) {
+        run_ps(&format!("$letter = '{}'\n{}", l, PROTECT_PS), false);
     }
 
     // ---------------- Sync-VaultLinks (ไม่ adopt) ----------------

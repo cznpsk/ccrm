@@ -1,8 +1,11 @@
 // ccrm (Rust beta) — phase 1: รายการแชท + fzf + resume · phase 2: lock / unlock / lock-status
-// งานที่ยังไม่พอร์ต (ตั้งค่าวอลต์/ย้ายโปรเจกต์/ตัวเฝ้า/อัปเดต) ส่งต่อให้สคริปต์เดิมที่ติดตั้งข้างกัน
+// phase 3: lock-auto / lid-watch / update + เช็คตอนเปิด (อัปเดต, ตัวเฝ้าพับจอ/task, ACL วอลต์)
+// งานที่ยังไม่พอร์ต (ตั้งค่าวอลต์/ย้ายโปรเจกต์) ส่งต่อให้สคริปต์เดิมที่ติดตั้งข้างกัน
 //   mac: ccrm-legacy (bash) · Windows: ccrm-core.ps1
+mod auto;
 mod ctx;
 mod list;
+mod update;
 mod vault;
 
 use ctx::{p2s, Ctx};
@@ -44,6 +47,23 @@ fn main() {
             #[cfg(windows)]
             win::init();
             std::process::exit(vault::status(&ctx));
+        }
+        // phase 3
+        Some("lock-auto") => {
+            #[cfg(windows)]
+            win::init();
+            let on = args.get(1).map(String::as_str) != Some("off");
+            #[cfg(windows)]
+            std::process::exit(auto::lock_auto(on));
+            #[cfg(not(windows))]
+            std::process::exit(auto::lock_auto(&ctx, on));
+        }
+        #[cfg(not(windows))]
+        Some("lid-watch") => std::process::exit(auto::lid_watch(&ctx)),
+        Some("update") => {
+            #[cfg(windows)]
+            win::init();
+            std::process::exit(update::run(&ctx, args.get(1).map(String::as_str) == Some("beta")));
         }
         Some(_) => delegate(&ctx, &args),
     }
@@ -218,20 +238,34 @@ fn ui(ctx: &Ctx) {
         std::process::exit(1);
     }
     let ic = &ctx.ic;
+    // มีเวอร์ชันใหม่ — ถามก่อนใช้งาน (ก่อนถามรหัสปลดล็อกด้วย)
+    let update_note = update::check(ctx);
     // ล็อกอยู่ — ปลดก่อน (Enter ว่าง = ออก)
     let mut lock_note = String::new();
     #[cfg(target_os = "macos")]
     vault::heal_lid_plist(ctx);
     if ctx.vault_configured() {
+        // mac: ตั้งก่อน v31 ไม่มีตัวเฝ้าพับจอ · Windows: ตั้งก่อน v29 ไม่มีล็อกตอนเข้าสู่ระบบ / task ยังเรียกสคริปต์
+        auto::startup(ctx);
+        let mut fresh = false;
         if !vault_mounted(ctx) {
             println!("{} session ถูกล็อกอยู่ (Enter ว่าง = ออก)", ic.lock.trim());
             if vault::unlock(ctx) != 0 || !vault_mounted(ctx) {
                 std::process::exit(1);
             }
+            fresh = true;
             // Enter ที่ค้างจากช่องรหัสจะหลุดเข้า fzf กลายเป็นกด resume — ล้างทิ้งก่อน
             #[cfg(windows)]
             win::flush_input();
         }
+        // วอลต์ที่ตั้งก่อน v35 — ACL ยังเปิดให้ Users (codex ไม่ยอมทำงาน) · เพิ่งปลดล็อก = unlock ตั้งให้แล้ว
+        #[cfg(windows)]
+        if !fresh {
+            if let Some(l) = ctx.vault_letter() {
+                vault::protect_vault_dirs(l);
+            }
+        }
+        let _ = fresh;
         lock_note = format!("  |  {} Ctrl-L=ล็อก", ic.unlock.trim());
     } else if (cfg!(windows) || cfg!(target_os = "macos")) && !ctx.nag_off_file().exists() {
         let ch = pick(
@@ -250,7 +284,7 @@ fn ui(ctx: &Ctx) {
         }
     }
 
-    let h1 = format!("ccrm {}{}  |  Ctrl-N=Claude ใหม่  Ctrl-X=Codex ใหม่", VER, lock_note);
+    let h1 = format!("ccrm {}{}  |  Ctrl-N=Claude ใหม่  Ctrl-X=Codex ใหม่{}", VER, lock_note, update_note);
     let mut h2 = if lock_note.is_empty() {
         "Enter=resume  Tab=เลือกลบ (กด Tab อีกครั้งยืนยัน)  Ctrl-A=รีเฟรช  Esc=ยกเลิก".to_string()
     } else {

@@ -61,6 +61,13 @@ if ($env:CCRM_CHANNEL -eq 'beta') {
   }
 } else {
   Move-ExeAway
+  # task ล็อกอัตโนมัติที่ตัว beta ตั้งไว้เรียก ccrm.exe (ที่เพิ่งเอาออก) — ตั้งใหม่ให้เรียกสคริปต์
+  $t = Get-ScheduledTask -TaskName 'ccrm-sleeplock' -ErrorAction SilentlyContinue
+  $rk = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'ccrm-sleeplock' -ErrorAction SilentlyContinue).'ccrm-sleeplock'
+  $ta = if ($t) { (@($t.Actions | ForEach-Object { $_.Arguments }) -join ' ') } else { '' }
+  if ($ta -like '*ccrm.exe*' -or $rk -like '*ccrm.exe*') {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $binDir 'ccrm-core.ps1') lock-auto | Out-Null
+  }
 }
 
 try {
