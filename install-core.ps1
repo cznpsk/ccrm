@@ -64,7 +64,8 @@ if ($channel -eq 'script') {
 }
 $exeOk = $false
 if ($exeUrl) {
-  $new = $exe + '.new'
+  # ต้องลงท้าย .exe — PowerShell รันไฟล์ .exe.new ไม่ได้ ("operation not supported") ทำให้ตก fallback สคริปต์ทุกเครื่อง (v57-v59)
+  $new = Join-Path $binDir 'ccrm.new.exe'
   try {
     Invoke-WebRequest -UseBasicParsing -Uri $exeUrl -OutFile $new -ErrorAction Stop
     $v = & $new --version 2>$null
