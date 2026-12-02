@@ -727,7 +727,7 @@ pub(crate) mod mac {
                 say(&format!(" {B}{}.{Z} 📁 {}   {D}ทั้งโฟลเดอร์ · {} · แชทแก้ {} ไฟล์{Z}", i + 1, t(ctx, &x.path), du_h(&x.path).trim(), x.files.len()));
             } else {
                 tot_k += file_size(&x.path) / 1024 + 1;
-                say(&format!(" {B}{}.{Z} 📄 {}   {D}{}{Z}", i + 1, t(ctx, &x.path), list::humanize(file_size(&x.path))));
+                say(&format!(" {B}{}.{Z} 📄 {}   {D}{}{Z}", i + 1, t(ctx, &x.path), du_h(&x.path).trim()));
             }
         }
         if !skips.is_empty() {

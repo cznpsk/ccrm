@@ -1015,6 +1015,205 @@ _proj_state() {
   echo ok
 }
 
+# ---- แชทที่ทำงานแค่ใน ~ : ย้ายเฉพาะไฟล์ที่แชทสร้าง/แก้ (เหมือนตัว Rust homefiles.rs) ----
+# claude: tool_use Write/Edit/MultiEdit/NotebookEdit · codex: หัว apply_patch (*** Add/Update File:, *** Move to:) cwd จาก turn_context
+_hf_jq_codex='
+def heads: [ splits("\r?\n") | (capture("^\\*\\*\\* (Add|Update) File: (?<p>.+)$") // capture("^\\*\\*\\* Move to: (?<p>.+)$") // empty) | .p ];
+def pp: if test("\\*\\*\\* ") then (heads as $h | if ($h|length) > 0 then $h[] else (gsub("\\\\n"; "\n") | gsub("\\\\\""; "\"") | gsub("\\\\\\\\"; "\\") | heads[]) end) else empty end;
+foreach (inputs | fromjson?) as $l ({c: "", out: null};
+  .out = null
+  | if ($l.type == "turn_context" or $l.type == "session_meta") then .c = ($l.payload.cwd // .c)
+    elif ($l.type == "response_item" and (($l.payload.type // "") as $t | ["function_call","custom_tool_call","local_shell_call"] | index($t))) then
+      (($l.payload.arguments // "") | if type == "string" then (fromjson? // {}) else . end) as $a
+      | .out = { w: (($a | objects | .workdir) // .c), ps: [ ($l.payload.input, $l.payload.arguments, $l.payload.action, $a) | .. | strings | pp ] }
+    else . end;
+  select(.out != null) | .out.w as $w | .out.ps[] | ($w + "\t" + .))'
+_hf_jq_claude='fromjson? | select(.type == "assistant") | (.cwd // "") as $c | .message.content[]? | select(type == "object" and .type == "tool_use" and (.name as $n | ["Write","Edit","MultiEdit","NotebookEdit"] | index($n))) | ($c + "\t" + (.input.file_path // .input.notebook_path // ""))'
+
+# ตัด ./ .. แบบไม่แตะดิสก์ (ไม่ตามลิงก์)
+_hf_norm() {
+  local IFS=/ x out=() i
+  for x in $1; do
+    case "$x" in ""|.) ;; ..) [[ ${#out[@]} -gt 0 ]] && unset "out[$(( ${#out[@]} - 1 ))]" ;; *) out+=("$x") ;; esac
+  done
+  printf '/%s' "${out[@]}"; [[ ${#out[@]} -gt 0 ]] || printf '/'
+}
+
+# $1 ไฟล์แชท $2 tag → path เต็มของไฟล์ที่แชทสร้าง/แก้ (ไม่ซ้ำ เรียงตามที่เจอ)
+_hf_raw() {
+  local c p
+  case "$2" in
+    claude*) grep -F '"tool_use"' "$1" 2>/dev/null | jq -Rr "$_hf_jq_claude" 2>/dev/null ;;
+    codex*)  grep -E '"(turn_context|session_meta)"|\*\*\* ' "$1" 2>/dev/null | jq -Rnr "$_hf_jq_codex" 2>/dev/null ;;
+  esac | while IFS=$'\t' read -r c p; do
+    [[ -n "$p" ]] || continue
+    case "$p" in
+      "~/"*) p="$HOME/${p#\~/}" ;;
+      /*) ;;
+      *) p="${c:-$HOME}/$p" ;;
+    esac
+    _hf_norm "$p"; echo
+  done | awk '!s[$0]++'
+}
+
+_hf_std=" Desktop Documents Downloads Pictures Music Movies Public Sites Dropbox Google_Drive OneDrive "
+_hf_never=" Library Applications bin go node_modules "
+_hf_in_vault() { local r; r=$(cd -P "$(dirname "$1")" 2>/dev/null && pwd); [[ "$r" == "$vault_mp" || "$r" == "$vault_mp/"* ]]; }
+_hf_has_marker() { local m; for m in $_proj_markers; do [[ -e "$1/$m" ]] && return 0; done; return 1; }
+
+# $1 ไฟล์แชท $2 tag → บรรทัด: D<TAB>โฟลเดอร์<TAB>ไฟล์ทั้งหมด(คั่น |)  หรือ  F<TAB>ไฟล์  · ท้ายสุด S<TAB>cfg<TAB>in<TAB>out<TAB>gone
+_hf_find() {
+  local p rel first n_cfg=0 n_in=0 n_out=0 n_gone=0 grp="" loose="" br key
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    if [[ "$p" != "$HOME/"* ]]; then n_out=$((n_out + 1)); continue; fi
+    rel="${p#$HOME/}"; first="${rel%%/*}"
+    if [[ "$first" == .* || "$_hf_never" == *" $first "* ]]; then n_cfg=$((n_cfg + 1)); continue; fi
+    if [[ ! -e "$p" && ! -L "$p" ]]; then n_gone=$((n_gone + 1)); continue; fi
+    [[ -d "$p" && ! -L "$p" ]] && continue
+    if [[ -L "$p" ]] || _hf_in_vault "$p"; then n_in=$((n_in + 1)); continue; fi
+    local isstd=""; [[ "$_hf_std" == *" ${first// /_} "* ]] && isstd=1
+    if [[ "$rel" != */* ]] || { [[ -n "$isstd" ]] && [[ "${rel#*/}" != */* ]]; }; then loose="$loose$p"$'\n'; continue; fi
+    if [[ -n "$isstd" ]]; then br="$HOME/$first/$(printf '%s' "${rel#*/}" | cut -d/ -f1)"; else br="$HOME/$first"; fi
+    grp="$grp$br"$'\t'"$p"$'\n'
+  done < <(_hf_raw "$1" "$2")
+  # กลุ่มตามสาย: โฟลเดอร์ลึกสุดที่ครอบทุกไฟล์ · ไล่ขึ้นหาไฟล์บอกโปรเจกต์ (ไม่เกินสาย)
+  local lca files cur pick
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    files=$(printf '%s' "$grp" | awk -F'\t' -v k="$key" '$1 == k {print $2}')
+    lca=""
+    while IFS= read -r p; do
+      if [[ -z "$lca" ]]; then lca=$(dirname "$p"); continue; fi
+      while [[ "$p" != "$lca/"* && "$lca" != "$key" && "$lca" == "$key"* ]]; do lca=$(dirname "$lca"); done
+    done <<< "$files"
+    [[ "$lca" == "$key" || "$lca" == "$key/"* ]] || lca="$key"
+    pick="$lca"; cur="$lca"
+    while :; do
+      if _hf_has_marker "$cur"; then pick="$cur"; break; fi
+      [[ "$cur" == "$key" ]] && break
+      cur=$(dirname "$cur"); [[ "$cur" == "$key" || "$cur" == "$key/"* ]] || break
+    done
+    printf 'D\t%s\t%s\n' "$pick" "$(printf '%s' "$files" | tr '\n' '|')"
+  done < <(printf '%s' "$grp" | cut -f1 | awk '!s[$0]++')
+  printf '%s' "$loose" | while IFS= read -r p; do [[ -n "$p" ]] && printf 'F\t%s\n' "$p"; done
+  printf 'S\t%s\t%s\t%s\t%s\n' "$n_cfg" "$n_in" "$n_out" "$n_gone"
+}
+
+# <วอลต์>/home-files/<path เดิม> — มีอยู่แล้วต่อท้าย -2 -3 …
+_hf_dst() {
+  local d="$vault_mp/home-files/${1#$HOME/}" b e m=2 c
+  [[ -e "$d" || -L "$d" ]] || { printf '%s' "$d"; return; }
+  b=$(basename "$d"); e=""; [[ "$b" == ?*.* ]] && { e=".${b##*.}"; b="${b%.*}"; }
+  while :; do c="$(dirname "$d")/$b-$m$e"; [[ -e "$c" || -L "$c" ]] || { printf '%s' "$c"; return; }; m=$((m + 1)); done
+}
+
+_hf_file_in() {   # $1 ไฟล์ $2 เวลา (ชื่อสำรอง)
+  local p="$1" dst bk busy="" pid me="$$ $PPID $(ps -o ppid= -p "$PPID" 2>/dev/null | tr -d ' ')"
+  for pid in $(lsof -t "$p" 2>/dev/null | sort -u); do [[ " $me " == *" $pid "* ]] || busy="$busy $pid"; done
+  if [[ -n "$busy" ]]; then
+    _say "${_c_r}⛔ ${p/#$HOME/~} — มีโปรแกรมเปิดไฟล์นี้อยู่ ปิดก่อนแล้วลองใหม่:$_c_0"; _proc_list "$busy" | while IFS= read -r l; do _say "   $_c_d$l"; done; return 1
+  fi
+  dst=$(_hf_dst "$p"); mkdir -p "$(dirname "$dst")"
+  if ! ditto "$p" "$dst" 2>/dev/null || ! cmp -s "$p" "$dst"; then
+    rm -f "$dst"; _say "${_c_r}✗ ${p/#$HOME/~} — คัดลอกไม่ครบ ของเดิมไม่ถูกแตะ$_c_0"; return 1
+  fi
+  bk="$HOME/.ccrm-plain-backup/home-files.$2/${p#$HOME/}"
+  mkdir -p "$(dirname "$bk")"; chmod 700 "$HOME/.ccrm-plain-backup" 2>/dev/null
+  if ! mv "$p" "$bk" 2>/dev/null; then rm -f "$dst"; _say "${_c_r}✗ ${p/#$HOME/~} — ย้ายของเดิมไปสำรองไม่ได้ ของเดิมไม่ถูกแตะ$_c_0"; return 1; fi
+  if ! ln -s "$dst" "$p" 2>/dev/null; then mv "$bk" "$p"; rm -f "$dst"; _say "${_c_r}✗ ${p/#$HOME/~} — สร้างลิงก์ไม่ได้ คืนของเดิมแล้ว$_c_0"; return 1; fi
+  mkdir -p "$vault_mp/.ccrm"; printf '%s\t%s\n' "$p" "$dst" >> "$vault_mp/.ccrm/home-files.tsv"
+  _say "${_c_g}✓ ${p/#$HOME/~} → ${dst/#$HOME/~}$_c_0"
+}
+
+_home_flow() {   # $1 ไฟล์แชท $2 tag
+  local found k kind path files st n=0 kinds=() paths=() cnt=() s_cfg=0 s_in=0 s_out=0 s_gone=0 skips="" tot=0 kb x
+  _say ""
+  _say "📂 แชทนี้ทำงานแค่ใน ~ ($HOME)"
+  _say "${_c_d}~ ทั้งก้อนย้ายไม่ได้ — กำลังหาไฟล์ที่แชทนี้สร้าง/แก้ ...$_c_0"
+  found=$(_hf_find "$1" "$2")
+  while IFS=$'\t' read -r kind path files; do
+    case "$kind" in
+      S) s_cfg="$path"; s_in="${files%%$'\t'*}"; x="${files#*$'\t'}"; s_out="${x%%$'\t'*}"; s_gone="${x#*$'\t'}" ;;
+      D)
+        st=$(_proj_state "$path")
+        case "$st" in
+          ok) n=$((n + 1)); kinds[$n]=D; paths[$n]="$path"; cnt[$n]=$(printf '%s' "$files" | tr '|' '\n' | grep -c .) ;;
+          in|out) s_in=$((s_in + $(printf '%s' "$files" | tr '|' '\n' | grep -c .))) ;;
+          deny) while IFS= read -r x; do [[ -n "$x" ]] && { n=$((n + 1)); kinds[$n]=F; paths[$n]="$x"; }; done < <(printf '%s' "$files" | tr '|' '\n') ;;
+        esac ;;
+      F) n=$((n + 1)); kinds[$n]=F; paths[$n]="$path" ;;
+    esac
+  done <<< "$found"
+  (( s_cfg > 0 )) && skips="$skips · $s_cfg ไฟล์ตั้งค่า/ซ่อน (~/.xxx, Library)"
+  (( s_in > 0 )) && skips="$skips · $s_in อยู่ในวอลต์แล้ว"
+  (( s_out > 0 )) && skips="$skips · $s_out อยู่นอก ~"
+  (( s_gone > 0 )) && skips="$skips · $s_gone ไม่มีแล้ว"
+  skips="${skips# · }"
+  _say ""
+  if (( n == 0 )); then
+    _say "ไม่เจอไฟล์ที่แชทนี้สร้าง/แก้ไว้ใต้ ~ ที่ย้ายได้ — ไม่ได้แตะอะไร"
+    [[ -n "$skips" ]] && _say "${_c_d}ข้าม: $skips$_c_0"
+    _say "   ${_c_d}แชทใหม่: cd เข้าโฟลเดอร์โปรเจกต์ก่อน แล้วค่อยเริ่มแชท — ย้ายทั้งโฟลเดอร์ได้$_c_0"
+    return 1
+  fi
+  _say "${_c_b}ไฟล์ที่แชทนี้สร้าง/แก้ไว้ใต้ ~$_c_0"
+  _say ""
+  for ((k = 1; k <= n; k++)); do
+    kb=$(du -sk "${paths[$k]}" 2>/dev/null | cut -f1); tot=$((tot + ${kb:-0}))
+    if [[ "${kinds[$k]}" == D ]]; then
+      _say " $_c_b$k.$_c_0 📁 ${paths[$k]/#$HOME/~}   ${_c_d}ทั้งโฟลเดอร์ · $(du -sh "${paths[$k]}" 2>/dev/null | cut -f1 | tr -d ' ') · แชทแก้ ${cnt[$k]} ไฟล์$_c_0"
+    else
+      _say " $_c_b$k.$_c_0 📄 ${paths[$k]/#$HOME/~}   ${_c_d}$(du -sh "${paths[$k]}" 2>/dev/null | cut -f1 | tr -d ' ')$_c_0"
+    fi
+  done
+  [[ -n "$skips" ]] && _say " ${_c_d}ข้าม: $skips$_c_0"
+  _say ""
+  _say "  ผลลัพธ์:"
+  _say "   • 📁 ย้ายทั้งโฟลเดอร์ — ที่เดิมกลายเป็นลิงก์ชี้เข้าวอลต์ path เดิมใช้ได้เหมือนเดิม"
+  _say "   • 📄 ย้ายไป ${vault_mp/#$HOME/~}/home-files/… — ที่เดิมกลายเป็นลิงก์ path เดิมใช้ได้เหมือนเดิม"
+  _say "   • ตอนล็อก เปิดไฟล์พวกนี้ไม่ได้ (Finder / VS Code / AI ทุกตัว)"
+  _say "   • ของเดิมเก็บสำรองไว้ที่ ~/.ccrm-plain-backup (ไม่เข้ารหัส) จนกว่าจะสั่ง ccrm lock-cleanup"
+  local pick nums="" tok a b vfree
+  printf '  %s│%s\n  %s│%s  %s%s%s' "$_c_c" "$_c_0" "$_c_c" "$_c_0" "$_c_y" "เลือก: Enter = ทั้งหมด · เลข เช่น 1,3 · 1-2 · n = ยกเลิก: " "$_c_0" > /dev/tty
+  read -r pick < /dev/tty
+  pick=$(printf '%s' "$pick" | tr ',' ' ')
+  if [[ "$pick" =~ ^[[:space:]]*([Aa]|all|ทั้งหมด)?[[:space:]]*$ ]]; then
+    for ((k = 1; k <= n; k++)); do nums="$nums $k"; done
+  elif [[ "$pick" =~ ^[[:space:]]*([Nn]|no|[Qq])[[:space:]]*$ ]]; then
+    _say "ยกเลิก — ไม่ได้แตะอะไร"; return 1
+  else
+    for tok in $pick; do
+      if [[ "$tok" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+        a=${BASH_REMATCH[1]}; b=${BASH_REMATCH[2]}; for ((k = a; k <= b; k++)); do nums="$nums $k"; done
+      elif [[ "$tok" =~ ^[0-9]+$ ]]; then nums="$nums $tok"
+      else _say "ไม่เข้าใจ \"$tok\" — ยกเลิก ไม่ได้แตะอะไร"; return 1; fi
+    done
+    for k in $nums; do (( k >= 1 && k <= n )) || { _say "ไม่มีเลข $k — ยกเลิก ไม่ได้แตะอะไร"; return 1; }; done
+    nums=$(printf '%s\n' $nums | awk '!s[$0]++' | tr '\n' ' ')
+  fi
+  set -- $nums
+  vfree=$(df -k "$vault_mp" | awk 'NR==2 {print $4}')
+  if (( tot + 524288 > vfree )); then
+    _say "${_c_r}⛔ ที่ว่างในวอลต์ไม่พอ: ต้องใช้ $(( tot / 1024 )) MB แต่ว่าง $(( vfree / 1024 )) MB (ต้องเหลือเผื่อ 512 MB)$_c_0"; return 1
+  fi
+  _ask_y "ย้าย $# รายการเข้าวอลต์เลยไหม? พิมพ์ y แล้วกด Enter (กด Enter เฉยๆ = ยกเลิก): " || { _say "ยกเลิก — ไม่ได้แตะอะไร"; return 1; }
+  local stamp done_n=0 total=$#; stamp=$(date +%Y%m%d-%H%M%S)
+  for k in "$@"; do
+    _say ""
+    if [[ "${kinds[$k]}" == D ]]; then
+      _say "$_c_b${paths[$k]/#$HOME/~}$_c_0"
+      [[ "$(_proj_state "${paths[$k]}")" == ok ]] && _project_in "${paths[$k]}" go && done_n=$((done_n + 1))
+    else
+      _hf_file_in "${paths[$k]}" "$stamp" && done_n=$((done_n + 1))
+    fi
+  done
+  _say ""
+  if (( done_n == total )); then _say "${_c_g}✓ เสร็จครบ $done_n รายการ$_c_0"
+  else _say "${_c_y}⚠ สำเร็จ $done_n จาก $total รายการ (ดูข้อความข้างบน)$_c_0"; fi
+  (( done_n > 0 ))
+}
+
 # $1 = path จากแถว (ไฟล์แชท / โฟลเดอร์ kimi) $2 = ช่อง tag (มีไอคอนปน)
 _project_move() {
   local f="$1" tag list n=0 c d st txt pick sel=() states=()
@@ -1024,11 +1223,7 @@ _project_move() {
   _say "${_c_d}กำลังดูว่าแชทนี้ทำงานในโฟลเดอร์ไหนบ้าง ...$_c_0"
   list=$(_cwds_of "$f" "$tag" | head -6)
   if [[ -z "$list" ]]; then
-    _say ""
-    _say "📂 แชทนี้ทำงานแค่ใน ~ ($HOME)"
-    _say "${_c_r}⛔ ย้ายไม่ได้ — ~ คือโฟลเดอร์ผู้ใช้ทั้งก้อน$_c_0"
-    _say "   ${_c_d}ทางแก้: cd เข้าโฟลเดอร์โปรเจกต์ก่อน แล้วค่อยเริ่มแชทใหม่ — แชทนั้นจะย้ายได้$_c_0"
-    return 1
+    _home_flow "$f" "$tag"; return $?
   fi
   _say ""
   _say "${_c_b}โฟลเดอร์ที่แชทนี้ใช้ทำงาน$_c_0"
