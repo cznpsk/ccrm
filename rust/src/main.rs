@@ -4,6 +4,7 @@
 // ใช้แค่เป็นทางสำรอง (พารามิเตอร์ภายในของ ccrm-core.ps1 · ccrm update script)
 mod auto;
 mod ctx;
+mod homefiles;
 mod list;
 mod proj;
 mod setup;

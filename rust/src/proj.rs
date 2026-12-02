@@ -563,11 +563,7 @@ pub(crate) mod mac {
         say(&format!("{D}กำลังดูว่าแชทนี้ทำงานในโฟลเดอร์ไหนบ้าง ...{Z}"));
         let list: Vec<(usize, String)> = list::cwds_of(ctx, &it).into_iter().take(6).collect();
         if list.is_empty() {
-            say("");
-            say(&format!("📂 แชทนี้ทำงานแค่ใน ~ ({})", ctx.home_s()));
-            say(&format!("{R}⛔ ย้ายไม่ได้ — ~ คือโฟลเดอร์ผู้ใช้ทั้งก้อน{Z}"));
-            say(&format!("   {D}ทางแก้: cd เข้าโฟลเดอร์โปรเจกต์ก่อน แล้วค่อยเริ่มแชทใหม่ — แชทนั้นจะย้ายได้{Z}"));
-            return false;
+            return home_flow(ctx, &it);
         }
         say("");
         say(&format!("{B}โฟลเดอร์ที่แชทนี้ใช้ทำงาน{Z}"));
@@ -620,6 +616,168 @@ pub(crate) mod mac {
             }
             _ => project_in(ctx, d, ""),
         }
+    }
+
+    // ---------------- แชทที่ทำงานแค่ใน ~ : ย้ายเฉพาะไฟล์ที่แชทสร้าง/แก้ ----------------
+    fn busy_file(p: &str) -> Vec<i32> {
+        let me = std::process::id();
+        let pp = unsafe { libc::getppid() } as u32;
+        let skip = [me.to_string(), pp.to_string(), ppid_of(pp)];
+        let mut v: Vec<i32> =
+            crate::vault::mac::out("lsof", &["-t", p]).lines().map(str::trim).filter(|l| !l.is_empty() && !skip.iter().any(|s| s == l)).filter_map(|l| l.parse().ok()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn file_size(p: &str) -> u64 {
+        fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// ไฟล์เดี่ยว → <วอลต์>/home-files/<path เดิม> · คัดลอก → เทียบเนื้อไฟล์ → ของเดิมไปสำรอง → ลิงก์ที่เดิม
+    fn file_in(ctx: &Ctx, p: &str, stamp: &str) -> bool {
+        let b = busy_file(p);
+        if !b.is_empty() {
+            say(&format!("{R}⛔ {} — มีโปรแกรมเปิดไฟล์นี้อยู่ ปิดก่อนแล้วลองใหม่:{Z}", t(ctx, p)));
+            for l in proc_lines(&b) {
+                say(&format!("   {D}{}", l));
+            }
+            return false;
+        }
+        let dst = crate::homefiles::file_dst(ctx, &ctx.vault_mp(), p);
+        let ds = p2s(&dst);
+        if let Some(d) = dst.parent() {
+            let _ = fs::create_dir_all(d);
+        }
+        if !run_ok("ditto", &[p, &ds]) || !crate::homefiles::same_content(Path::new(p), &dst) {
+            let _ = fs::remove_file(&dst);
+            say(&format!("{R}✗ {} — คัดลอกไม่ครบ ของเดิมไม่ถูกแตะ{Z}", t(ctx, p)));
+            return false;
+        }
+        let bk = mkdir_bk(ctx).join(format!("home-files.{}", stamp)).join(crate::homefiles::rel_of(ctx, p));
+        if let Some(d) = bk.parent() {
+            let _ = fs::create_dir_all(d);
+        }
+        if fs::rename(p, &bk).is_err() {
+            let _ = fs::remove_file(&dst);
+            say(&format!("{R}✗ {} — ย้ายของเดิมไปสำรองไม่ได้ ของเดิมไม่ถูกแตะ{Z}", t(ctx, p)));
+            return false;
+        }
+        if symlink(&dst, p).is_err() {
+            let _ = fs::rename(&bk, p);
+            let _ = fs::remove_file(&dst);
+            say(&format!("{R}✗ {} — สร้างลิงก์ไม่ได้ คืนของเดิมแล้ว{Z}", t(ctx, p)));
+            return false;
+        }
+        list::append(&ctx.vault_mp().join(".ccrm/home-files.tsv"), &format!("{}\t{}", p, ds));
+        say(&format!("{G}✓ {} → {}{Z}", t(ctx, p), t(ctx, &ds)));
+        true
+    }
+
+    fn home_flow(ctx: &Ctx, it: &crate::list::Item) -> bool {
+        use crate::homefiles::{self, Kind};
+        say("");
+        say(&format!("📂 แชทนี้ทำงานแค่ใน ~ ({})", ctx.home_s()));
+        say(&format!("{D}~ ทั้งก้อนย้ายไม่ได้ — กำลังหาไฟล์ที่แชทนี้สร้าง/แก้ ...{Z}"));
+        let fd = homefiles::find(ctx, it);
+        // โฟลเดอร์ที่ย้ายไม่ได้ (ระบบ/ใหญ่) → แตกเป็นไฟล์เดี่ยว · อยู่ในวอลต์แล้ว → นับข้าม
+        let mut items: Vec<homefiles::HItem> = vec![];
+        let mut skip_in = fd.skip_in;
+        for x in fd.items {
+            if x.kind == Kind::Dir {
+                match state(ctx, &x.path) {
+                    "ok" => items.push(x),
+                    "in" | "out" => skip_in += x.files.len(),
+                    "deny" => items.extend(x.files.iter().map(|f| homefiles::HItem { kind: Kind::File, path: f.clone(), files: vec![f.clone()] })),
+                    _ => {}
+                }
+            } else {
+                items.push(x);
+            }
+        }
+        let mut skips = vec![];
+        if fd.skip_cfg > 0 {
+            skips.push(format!("{} ไฟล์ตั้งค่า/ซ่อน (~/.xxx, Library)", fd.skip_cfg));
+        }
+        if skip_in > 0 {
+            skips.push(format!("{} อยู่ในวอลต์แล้ว", skip_in));
+        }
+        if fd.skip_out > 0 {
+            skips.push(format!("{} อยู่นอก ~", fd.skip_out));
+        }
+        if fd.gone > 0 {
+            skips.push(format!("{} ไม่มีแล้ว", fd.gone));
+        }
+        say("");
+        if items.is_empty() {
+            say("ไม่เจอไฟล์ที่แชทนี้สร้าง/แก้ไว้ใต้ ~ ที่ย้ายได้ — ไม่ได้แตะอะไร");
+            if !skips.is_empty() {
+                say(&format!("{D}ข้าม: {}{Z}", skips.join(" · ")));
+            }
+            say(&format!("   {D}แชทใหม่: cd เข้าโฟลเดอร์โปรเจกต์ก่อน แล้วค่อยเริ่มแชท — ย้ายทั้งโฟลเดอร์ได้{Z}"));
+            return false;
+        }
+        say(&format!("{B}ไฟล์ที่แชทนี้สร้าง/แก้ไว้ใต้ ~{Z}"));
+        say("");
+        let mut tot_k: u64 = 0;
+        for (i, x) in items.iter().enumerate() {
+            if x.kind == Kind::Dir {
+                let k = du_k(&x.path);
+                tot_k += k;
+                say(&format!(" {B}{}.{Z} 📁 {}   {D}ทั้งโฟลเดอร์ · {} · แชทแก้ {} ไฟล์{Z}", i + 1, t(ctx, &x.path), du_h(&x.path).trim(), x.files.len()));
+            } else {
+                tot_k += file_size(&x.path) / 1024 + 1;
+                say(&format!(" {B}{}.{Z} 📄 {}   {D}{}{Z}", i + 1, t(ctx, &x.path), list::humanize(file_size(&x.path))));
+            }
+        }
+        if !skips.is_empty() {
+            say(&format!(" {D}ข้าม: {}{Z}", skips.join(" · ")));
+        }
+        say("");
+        say("  ผลลัพธ์:");
+        say("   • 📁 ย้ายทั้งโฟลเดอร์ — ที่เดิมกลายเป็นลิงก์ชี้เข้าวอลต์ path เดิมใช้ได้เหมือนเดิม");
+        say(&format!("   • 📄 ย้ายไป {}/home-files/… — ที่เดิมกลายเป็นลิงก์ path เดิมใช้ได้เหมือนเดิม", t(ctx, &mp(ctx))));
+        say("   • ตอนล็อก เปิดไฟล์พวกนี้ไม่ได้ (Finder / VS Code / AI ทุกตัว)");
+        say("   • ของเดิมเก็บสำรองไว้ที่ ~/.ccrm-plain-backup (ไม่เข้ารหัส) จนกว่าจะสั่ง ccrm lock-cleanup");
+        let ans = ask_line("เลือก: Enter = ทั้งหมด · เลข เช่น 1,3 · 1-2 · n = ยกเลิก: ");
+        let nums = match homefiles::pick_items(&ans, items.len()) {
+            Ok(v) => v,
+            Err(e) => {
+                say(&e);
+                return false;
+            }
+        };
+        let vfree = df_k(&ctx.vault_mp());
+        if tot_k + 524288 > vfree {
+            say(&format!("{R}⛔ ที่ว่างในวอลต์ไม่พอ: ต้องใช้ {} MB แต่ว่าง {} MB (ต้องเหลือเผื่อ 512 MB){Z}", tot_k / 1024, vfree / 1024));
+            return false;
+        }
+        if !ask_y(&format!("ย้าย {} รายการเข้าวอลต์เลยไหม? พิมพ์ y แล้วกด Enter (กด Enter เฉยๆ = ยกเลิก): ", nums.len())) {
+            say("ยกเลิก — ไม่ได้แตะอะไร");
+            return false;
+        }
+        let stamp = ts();
+        let mut done = 0;
+        for &k in &nums {
+            let x = &items[k - 1];
+            say("");
+            let ok = if x.kind == Kind::Dir {
+                say(&format!("{B}{}{Z}", t(ctx, &x.path)));
+                state(ctx, &x.path) == "ok" && project_in(ctx, &x.path, "go")
+            } else {
+                file_in(ctx, &x.path, &stamp)
+            };
+            if ok {
+                done += 1;
+            }
+        }
+        say("");
+        if done == nums.len() {
+            say(&format!("{G}✓ เสร็จครบ {} รายการ{Z}", done));
+        } else {
+            say(&format!("{Y}⚠ สำเร็จ {} จาก {} รายการ (ดูข้อความข้างบน){Z}", done, nums.len()));
+        }
+        done > 0
     }
 
     /// ccrm project-move <แถว> <tag> — เรียกจาก Ctrl-E ใน fzf (popup จอแยก ค้างข้อความไว้ให้อ่าน)
@@ -1452,10 +1610,7 @@ pub(crate) mod win {
         say(ctx, &format!("{}กำลังดูว่าแชทนี้ทำงานในโฟลเดอร์ไหนบ้าง ...{}", k.d, k.z));
         let list: Vec<(usize, String)> = list::cwds_of(ctx, &it).into_iter().take(6).collect();
         if list.is_empty() {
-            say(ctx, "");
-            say(ctx, &format!("📂 แชทนี้ทำงานแค่ใน ~ ({})", ctx.home_s()));
-            say(ctx, &format!("{}× ย้ายไม่ได้ — ~ คือโฟลเดอร์ผู้ใช้ทั้งก้อน{}", k.r, k.z));
-            say(ctx, &format!("   {}ทางแก้: cd เข้าโฟลเดอร์โปรเจกต์ก่อน แล้วค่อยเริ่มแชทใหม่ — แชทนั้นจะย้ายได้{}", k.d, k.z));
+            home_flow(ctx, &it, vl);
             return;
         }
         say(ctx, "");
@@ -1505,6 +1660,174 @@ pub(crate) mod win {
             _ => {
                 project_in(ctx, d, vl, "");
             }
+        }
+    }
+
+    // ---------------- แชทที่ทำงานแค่ใน ~ : ย้ายเฉพาะไฟล์ที่แชทสร้าง/แก้ ----------------
+    /// มีโปรแกรมเปิดไฟล์อยู่ = เปิดแบบไม่แชร์ไม่ได้
+    fn file_busy(p: &str) -> bool {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).share_mode(0).open(p).is_err()
+    }
+
+    fn file_size(p: &str) -> u64 {
+        fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// ไฟล์เดี่ยว → V:\home-files\<path เดิม> · คัดลอก → เทียบเนื้อไฟล์ → ของเดิมไปสำรอง → symlink ที่เดิม (ต้องมีสิทธิ์)
+    /// สร้าง symlink ไม่ได้ (ไม่ใช่แอดมิน/ไม่เปิด Developer Mode) = ไม่ทิ้งลิงก์ บอกที่อยู่ใหม่แทน · คืน (สำเร็จ, มีลิงก์)
+    fn file_in(ctx: &Ctx, p: &str, vl: char, stamp: &str) -> (bool, bool) {
+        let k = col(ctx);
+        if file_busy(p) {
+            say(ctx, &format!("{}× {} — มีโปรแกรมเปิดไฟล์นี้อยู่ ปิดก่อนแล้วลองใหม่{}", k.r, show(ctx, p), k.z));
+            return (false, false);
+        }
+        let root = PathBuf::from(format!("{}:\\", vl));
+        let dst = crate::homefiles::file_dst(ctx, &root, p);
+        let ds = p2s(&dst);
+        if let Some(d) = dst.parent() {
+            let _ = fs::create_dir_all(d);
+        }
+        if fs::copy(p, &dst).is_err() || !crate::homefiles::same_content(Path::new(p), &dst) {
+            let _ = fs::remove_file(&dst);
+            say(ctx, &format!("{}✗ {} — คัดลอกไม่ครบ ของเดิมไม่ถูกแตะ{}", k.r, show(ctx, p), k.z));
+            return (false, false);
+        }
+        let bk = plain_backup(ctx).join(format!("home-files.{}", stamp)).join(crate::homefiles::rel_of(ctx, p));
+        if let Some(d) = bk.parent() {
+            let _ = fs::create_dir_all(d);
+        }
+        if fs::rename(p, &bk).is_err() {
+            let _ = fs::remove_file(&dst);
+            say(ctx, &format!("{}✗ {} — ย้ายของเดิมไปสำรองไม่ได้ ของเดิมไม่ถูกแตะ{}", k.r, show(ctx, p), k.z));
+            return (false, false);
+        }
+        let linked = std::os::windows::fs::symlink_file(&dst, p).is_ok();
+        let pl = proj_list_file(ctx);
+        if let Some(d) = pl.parent() {
+            let _ = fs::create_dir_all(d);
+        }
+        append_crlf(&pl.with_file_name("home-files.tsv"), &format!("{}\t{}", p, ds));
+        if linked {
+            say(ctx, &format!("{}✓ {} → {}{}", k.g, show(ctx, p), ds, k.z));
+        } else {
+            say(ctx, &format!("{}✓ {} ย้ายแล้ว — อยู่ที่ {} (ที่เดิมไม่มีลิงก์){}", k.g, show(ctx, p), ds, k.z));
+        }
+        (true, linked)
+    }
+
+    fn home_flow(ctx: &Ctx, it: &crate::list::Item, vl: char) {
+        use crate::homefiles::{self, Kind};
+        let k = col(ctx);
+        say(ctx, "");
+        say(ctx, &format!("📂 แชทนี้ทำงานแค่ใน ~ ({})", ctx.home_s()));
+        say(ctx, &format!("{}~ ทั้งก้อนย้ายไม่ได้ — กำลังหาไฟล์ที่แชทนี้สร้าง/แก้ ...{}", k.d, k.z));
+        let fd = homefiles::find(ctx, it);
+        let mut items: Vec<homefiles::HItem> = vec![];
+        let mut skip_in = fd.skip_in;
+        for x in fd.items {
+            if x.kind == Kind::Dir {
+                match state(ctx, &x.path, vl) {
+                    "ok" => items.push(x),
+                    "in" | "out" => skip_in += x.files.len(),
+                    "deny" => items.extend(x.files.iter().map(|f| homefiles::HItem { kind: Kind::File, path: f.clone(), files: vec![f.clone()] })),
+                    _ => {}
+                }
+            } else {
+                items.push(x);
+            }
+        }
+        let mut skips = vec![];
+        if fd.skip_cfg > 0 {
+            skips.push(format!("{} ไฟล์ตั้งค่า/ซ่อน (~\\.xxx, AppData)", fd.skip_cfg));
+        }
+        if skip_in > 0 {
+            skips.push(format!("{} อยู่ในวอลต์แล้ว", skip_in));
+        }
+        if fd.skip_out > 0 {
+            skips.push(format!("{} อยู่นอก ~", fd.skip_out));
+        }
+        if fd.gone > 0 {
+            skips.push(format!("{} ไม่มีแล้ว", fd.gone));
+        }
+        say(ctx, "");
+        if items.is_empty() {
+            say(ctx, "ไม่เจอไฟล์ที่แชทนี้สร้าง/แก้ไว้ใต้ ~ ที่ย้ายได้ — ไม่ได้แตะอะไร");
+            if !skips.is_empty() {
+                say(ctx, &format!("{}ข้าม: {}{}", k.d, skips.join(" · "), k.z));
+            }
+            say(ctx, &format!("   {}แชทใหม่: cd เข้าโฟลเดอร์โปรเจกต์ก่อน แล้วค่อยเริ่มแชท — ย้ายทั้งโฟลเดอร์ได้{}", k.d, k.z));
+            return;
+        }
+        say(ctx, &format!("{}ไฟล์ที่แชทนี้สร้าง/แก้ไว้ใต้ ~{}", k.b, k.z));
+        say(ctx, "");
+        let mut tot: u64 = 0;
+        for (i, x) in items.iter().enumerate() {
+            if x.kind == Kind::Dir {
+                let (_, b) = tree_sig(Path::new(&x.path));
+                tot += b;
+                say(ctx, &format!(" {}{}.{} 📁 {}   {}ทั้งโฟลเดอร์ · {}B · แชทแก้ {} ไฟล์{}", k.b, i + 1, k.z, show(ctx, &x.path), k.d, fmt_size(b).trim(), x.files.len(), k.z));
+            } else {
+                let b = file_size(&x.path);
+                tot += b;
+                say(ctx, &format!(" {}{}.{} 📄 {}   {}{}B{}", k.b, i + 1, k.z, show(ctx, &x.path), k.d, fmt_size(b).trim(), k.z));
+            }
+        }
+        if !skips.is_empty() {
+            say(ctx, &format!(" {}ข้าม: {}{}", k.d, skips.join(" · "), k.z));
+        }
+        say(ctx, "");
+        say(ctx, "  ผลลัพธ์:");
+        say(ctx, "   • 📁 ย้ายทั้งโฟลเดอร์ — ที่เดิมกลายเป็น junction ชี้เข้าวอลต์ path เดิมใช้ได้เหมือนเดิม");
+        say(ctx, &format!("   • 📄 ย้ายไป {}:\\home-files\\… — ที่เดิมเป็นลิงก์ถ้าเครื่องยอม (แอดมิน/Developer Mode)", vl));
+        say(ctx, "     ไม่งั้นที่เดิมจะไม่มีไฟล์ — เปิดแชทเดิมต่อ ต้องบอก AI ที่อยู่ใหม่เอง");
+        say(ctx, "   • ตอนล็อก เปิดไฟล์พวกนี้ไม่ได้ (Explorer / VS Code / AI ทุกตัว)");
+        say(ctx, "   • ของเดิมเก็บสำรองไว้ใน ~\\.ccrm-plain-backup (ไม่เข้ารหัส) จนกว่าจะสั่ง ccrm lock-cleanup");
+        let ans = ask_line(ctx, "เลือก: Enter = ทั้งหมด · เลข เช่น 1,3 · 1-2 · n = ยกเลิก: ");
+        let nums = match homefiles::pick_items(&ans, items.len()) {
+            Ok(v) => v,
+            Err(e) => {
+                say(ctx, &e);
+                return;
+            }
+        };
+        let free = free_bytes(&format!("{}:\\", vl));
+        if tot + 512 * 1024 * 1024 > free {
+            say(ctx, &format!("{}× ที่ว่างในวอลต์ไม่พอ: ต้องใช้ {}B แต่ว่าง {}B (ต้องเหลือเผื่อ 512 MB){}", k.r, fmt_size(tot), fmt_size(free), k.z));
+            return;
+        }
+        if !ask_yes(ctx, &format!("ย้าย {} รายการเข้าวอลต์เลยไหม? พิมพ์ y แล้วกด Enter (กด Enter เฉยๆ = ยกเลิก): ", nums.len())) {
+            say(ctx, "ยกเลิก — ไม่ได้แตะอะไร");
+            return;
+        }
+        let stamp = ts();
+        let (mut done, mut nolink) = (0, 0);
+        for &i in &nums {
+            let x = &items[i - 1];
+            say(ctx, "");
+            let ok = if x.kind == Kind::Dir {
+                say(ctx, &format!("{}{}{}", k.b, show(ctx, &x.path), k.z));
+                state(ctx, &x.path, vl) == "ok" && project_in(ctx, &x.path, vl, "go")
+            } else {
+                let (ok, linked) = file_in(ctx, &x.path, vl, &stamp);
+                if ok && !linked {
+                    nolink += 1;
+                }
+                ok
+            };
+            if ok {
+                done += 1;
+            }
+        }
+        say(ctx, "");
+        if done == nums.len() {
+            say(ctx, &format!("{}✓ เสร็จครบ {} รายการ{}", k.g, done, k.z));
+        } else {
+            say(ctx, &format!("{}! สำเร็จ {} จาก {} รายการ (ดูข้อความข้างบน){}", k.y, done, nums.len(), k.z));
+        }
+        if nolink > 0 {
+            say(ctx, &format!("{}! {} ไฟล์ไม่มีลิงก์ที่เดิม (เครื่องไม่ยอมให้สร้าง symlink) — เปิดจาก {}:\\home-files แทน{}", k.y, nolink, vl, k.z));
+            say(ctx, &format!("   {}อยากให้มีลิงก์: เปิด Settings → System → For developers → Developer Mode{}", k.d, k.z));
         }
     }
 
