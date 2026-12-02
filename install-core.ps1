@@ -41,27 +41,51 @@ function Move-ExeAway {
     Move-Item -LiteralPath $exe -Destination $old -Force
   }
 }
+# ปกติ (v57+) = ccrm.exe ตัว Rust จาก releases/latest · beta = จาก prerelease beta-* ล่าสุด
+# script = สคริปต์อย่างเดียว (ถอยกลับ) · โหลด/รัน exe ไม่ได้ = ใช้สคริปต์เหมือนเดิม (ccrm.cmd + ccrm-core.ps1 วางไว้เสมอ)
 $betaTag = $null
-if ($env:CCRM_CHANNEL -eq 'beta') {
-  $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-  $target = if ($arch -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+$rustNote = ''
+$channel = $env:CCRM_CHANNEL
+$arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$target = if ($arch -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+$exeUrl = $null
+if ($channel -eq 'script') {
+  $exeUrl = $null
+} elseif ($channel -eq 'beta') {
   try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $rels = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/cznpsk/ccrm/releases?per_page=30' -Headers @{ 'User-Agent' = 'ccrm-installer' }
     $betaTag = @($rels | Where-Object { $_.tag_name -like 'beta-*' } | Select-Object -First 1).tag_name
   } catch { $betaTag = $null }
-  if (-not $betaTag) {
-    Write-Host 'หา release beta ไม่เจอ — ยังใช้สคริปต์เดิมต่อ'
-  } else {
-    $new = $exe + '.new'
-    Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/cznpsk/ccrm/releases/download/$betaTag/ccrm-$target.exe" -OutFile $new
+  if ($betaTag) { $exeUrl = "https://github.com/cznpsk/ccrm/releases/download/$betaTag/ccrm-$target.exe" }
+  else { Write-Host 'หา release beta ไม่เจอ — ใช้แบบสคริปต์' }
+} else {
+  $exeUrl = "$raw/ccrm-$target.exe?ts=$([DateTimeOffset]::Now.ToUnixTimeSeconds())"
+}
+$exeOk = $false
+if ($exeUrl) {
+  $new = $exe + '.new'
+  try {
+    Invoke-WebRequest -UseBasicParsing -Uri $exeUrl -OutFile $new -ErrorAction Stop
+    $v = & $new --version 2>$null
+    if ($LASTEXITCODE -eq 0 -and "$v" -like 'ccrm *') { $exeOk = $true }
+  } catch { $exeOk = $false }
+  if ($exeOk) {
     Move-ExeAway
     Move-Item -LiteralPath $new -Destination $exe -Force
-    Write-Host "ติดตั้ง ccrm beta ($betaTag, $target) แล้ว — กลับเป็นสคริปต์: ccrm update"
+    if ($channel -eq 'beta') { Write-Host "ติดตั้ง ccrm beta ($betaTag, $target) แล้ว — กลับเป็นตัวปกติ: ccrm update" }
+    else { $rustNote = ' (Rust)'; Write-Host "ติดตั้ง ccrm ตัว Rust ($target) แล้ว — ถอยกลับเป็นสคริปต์: ccrm update script" }
+  } else {
+    Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+    $betaTag = $null
+    Write-Host 'โหลด/รันตัว Rust ไม่ได้ — ใช้แบบสคริปต์ไปก่อน'
   }
-} else {
+}
+if (-not $exeOk) {
   Move-ExeAway
-  # task ล็อกอัตโนมัติที่ตัว beta ตั้งไว้เรียก ccrm.exe (ที่เพิ่งเอาออก) — ตั้งใหม่ให้เรียกสคริปต์
+}
+if ($channel -ne 'beta') {
+  # task ล็อกอัตโนมัติที่ตัว beta ตั้งไว้เรียก ccrm.exe — ตั้งใหม่ในแบบสคริปต์ (สคริปต์ดูแล lock-auto ในตัวปกติ)
   $t = Get-ScheduledTask -TaskName 'ccrm-sleeplock' -ErrorAction SilentlyContinue
   $rk = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'ccrm-sleeplock' -ErrorAction SilentlyContinue).'ccrm-sleeplock'
   $ta = if ($t) { (@($t.Actions | ForEach-Object { $_.Arguments }) -join ' ') } else { '' }
@@ -100,5 +124,5 @@ if (-not (Test-Path (Join-Path $env:LOCALAPPDATA 'ccrm\vault.hc'))) {
 $verLine = Select-String -LiteralPath (Join-Path $binDir 'ccrm-core.ps1') -Pattern '^\$ver = (\d+)' | Select-Object -First 1
 $installedVer = if ($verLine) { $verLine.Matches[0].Groups[1].Value } else { '?' }
 Write-Host ''
-$betaNote = if ($betaTag -and (Test-Path -LiteralPath $exe)) { " + $betaTag" } else { '' }
+$betaNote = if ($betaTag -and (Test-Path -LiteralPath $exe)) { " + $betaTag" } else { $rustNote }
 Write-Host "ติดตั้งเสร็จ v$installedVer$betaNote — เปิด terminal ใหม่แล้วพิมพ์ ccrm"

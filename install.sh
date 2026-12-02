@@ -25,50 +25,71 @@ install_dep() {
 install_dep fzf fzf
 install_dep jq jq
 
-# beta = ตัว Rust (ccrm) + สคริปต์นี้เป็น ccrm-legacy ข้างกัน ให้ตัว Rust ส่งงานที่ยังไม่พอร์ตมาให้
+# ปกติ (v57+) = ตัว Rust จาก releases/latest · beta = ตัว Rust จาก prerelease beta-* ล่าสุด
+# script = สคริปต์อย่างเดียว (ถอยกลับ) — ตัว Rust ใช้สคริปต์นี้เป็น ccrm-legacy ข้างกัน ส่งงานที่ยังไม่พอร์ตให้
+# โหลด/รันตัว Rust ไม่ได้ หรือเครื่องไม่รองรับ = ติดตั้งแบบสคริปต์เหมือนเดิม
 channel="${1:-${CCRM_CHANNEL:-}}"
 bin="$HOME/.local/bin"
 mkdir -p "$bin"
-script_dest="$bin/ccrm"
-[[ "$channel" == beta ]] && script_dest="$bin/ccrm-legacy"
 # เขียนไฟล์ชั่วคราวแล้ว mv — ไม่เขียนทับไฟล์ที่กำลังรันอยู่
-tmp="$script_dest.new.$$"
+tmp="$bin/ccrm-legacy.new.$$"
 if [[ -n "$script_dir" && -f "$script_dir/ccrm" ]]; then
   cp "$script_dir/ccrm" "$tmp"
 else
   curl -fsSL "$raw/ccrm?ts=$(date +%s)" -o "$tmp"
 fi
 chmod +x "$tmp"
-mv -f "$tmp" "$script_dest"
+mv -f "$tmp" "$bin/ccrm-legacy"
+script_dest="$bin/ccrm-legacy"
 
-if [[ "$channel" == beta ]]; then
-  case "$os/$(uname -m)" in
-    Darwin/arm64) target=aarch64-apple-darwin ;;
-    Darwin/x86_64) target=x86_64-apple-darwin ;;
-    *) echo "ยังไม่มี ccrm beta สำหรับ $os/$(uname -m) — ใช้ ccrm update (สคริปต์) ไปก่อน"; rm -f "$bin/ccrm-legacy"; exit 1 ;;
-  esac
-  # prerelease beta-* ล่าสุด (API สาธารณะ ไม่ต้อง login)
-  tag=$(curl -fsSL "https://api.github.com/repos/cznpsk/ccrm/releases?per_page=30" \
-    | jq -r '[.[] | select(.tag_name | startswith("beta-"))][0].tag_name // empty')
-  if [[ -z "$tag" ]]; then
-    echo "หา release beta ไม่เจอ — ยังใช้สคริปต์เดิมต่อ"
-    mv -f "$bin/ccrm-legacy" "$bin/ccrm"
-    exit 1
+# สคริปต์อย่างเดียว — ccrm-legacy กลายเป็น ccrm
+_as_script() {
+  mv -f "$bin/ccrm-legacy" "$bin/ccrm"
+  script_dest="$bin/ccrm"
+  [[ -n "${1:-}" ]] && echo "$1"
+  echo "ติดตั้ง ccrm (สคริปต์) ไปที่ ~/.local/bin/ccrm แล้ว"
+}
+
+target=""
+case "$os/$(uname -m)" in
+  Darwin/arm64) target=aarch64-apple-darwin ;;
+  Darwin/x86_64) target=x86_64-apple-darwin ;;
+esac
+
+tag=""
+if [[ "$channel" == script ]]; then
+  _as_script
+elif [[ -z "$target" ]]; then
+  _as_script "ยังไม่มี ccrm ตัว Rust สำหรับ $os/$(uname -m) — ใช้แบบสคริปต์"
+else
+  url="$raw/ccrm-$target"
+  if [[ "$channel" == beta ]]; then
+    # prerelease beta-* ล่าสุด (API สาธารณะ ไม่ต้อง login)
+    tag=$(curl -fsSL "https://api.github.com/repos/cznpsk/ccrm/releases?per_page=30" \
+      | jq -r '[.[] | select(.tag_name | startswith("beta-"))][0].tag_name // empty')
+    url="https://github.com/cznpsk/ccrm/releases/download/$tag/ccrm-$target"
   fi
   tmp="$bin/ccrm.new.$$"
-  curl -fsSL "https://github.com/cznpsk/ccrm/releases/download/$tag/ccrm-$target" -o "$tmp"
-  chmod +x "$tmp"
-  if ! "$tmp" --version >/dev/null 2>&1; then
-    rm -f "$tmp"
-    echo "ตัว beta ที่โหลดมารันไม่ได้ — ยังใช้สคริปต์เดิมต่อ"
-    mv -f "$bin/ccrm-legacy" "$bin/ccrm"
-    exit 1
+  if [[ "$channel" == beta && -z "$tag" ]]; then
+    _as_script "หา release beta ไม่เจอ — ใช้แบบสคริปต์"
+  elif ! curl -fsSL "$url?ts=$(date +%s)" -o "$tmp" 2>/dev/null; then
+    rm -f "$tmp"; tag=""
+    _as_script "โหลดตัว Rust ไม่ได้ — ใช้แบบสคริปต์ไปก่อน"
+  else
+    chmod +x "$tmp"
+    if ! "$tmp" --version >/dev/null 2>&1; then
+      rm -f "$tmp"; tag=""
+      _as_script "ตัว Rust ที่โหลดมารันไม่ได้ — ใช้แบบสคริปต์ไปก่อน"
+    else
+      mv -f "$tmp" "$bin/ccrm"
+      if [[ "$channel" == beta ]]; then
+        echo "ติดตั้ง ccrm beta ($tag, $target) ไปที่ ~/.local/bin/ccrm แล้ว — กลับเป็นตัวปกติ: ccrm update"
+      else
+        tag="Rust"
+        echo "ติดตั้ง ccrm ($target) ไปที่ ~/.local/bin/ccrm แล้ว — ถอยกลับเป็นสคริปต์: ccrm update script"
+      fi
+    fi
   fi
-  mv -f "$tmp" "$bin/ccrm"
-  echo "ติดตั้ง ccrm beta ($tag, $target) ไปที่ ~/.local/bin/ccrm แล้ว — กลับเป็นสคริปต์: ccrm update"
-else
-  rm -f "$bin/ccrm-legacy"
-  echo "ติดตั้ง ccrm ไปที่ ~/.local/bin/ccrm แล้ว"
 fi
 
 case ":$PATH:" in

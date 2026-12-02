@@ -10,14 +10,15 @@
 #   ไม่มี resume-by-id ตรงๆ เลยใช้ --session-file แทน (ต้อง cd เข้า project เดิมก่อนเสมอ)
 set -uo pipefail
 
-ver=56
+ver=57
 raw="https://github.com/cznpsk/ccrm/releases/latest/download"
 
 if [[ "${1:-}" == "update" ]]; then
   # ดึงจาก release asset — raw.githubusercontent แคชค้าง 5 นาทีแม้ใส่ ?ts
-  # ccrm update beta = ลงตัว Rust beta (สคริปต์นี้ย้ายไปเป็น ccrm-legacy) · ccrm update = กลับเป็นสคริปต์
-  if [[ "${2:-}" == beta ]]; then
-    exec bash -c "curl -fsSL '$raw/install.sh?ts=$(date +%s)' | bash -s beta"
+  # ccrm update = ตัวปกติ (v57+ ตัว Rust + สคริปต์นี้เป็น ccrm-legacy) · ccrm update beta = ตัว Rust beta
+  # ccrm update script = ถอยกลับเป็นสคริปต์อย่างเดียว
+  if [[ "${2:-}" == beta || "${2:-}" == script ]]; then
+    exec bash -c "curl -fsSL '$raw/install.sh?ts=$(date +%s)' | bash -s ${2}"
   fi
   exec bash -c "curl -fsSL '$raw/install.sh?ts=$(date +%s)' | bash"
 fi
@@ -410,7 +411,6 @@ _lid_hook() {
   <key>Label</key><string>com.cznpsk.ccrm-lidlock</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
     <string>$HOME/.local/bin/ccrm</string>
     <string>lid-watch</string>
   </array>
