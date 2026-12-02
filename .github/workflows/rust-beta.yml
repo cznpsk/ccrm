@@ -3,7 +3,7 @@
 name: rust-beta
 on:
   push:
-    tags: ['beta-*']
+    tags: ['beta-*', 'rel-v*']
 permissions:
   contents: write
 jobs:
@@ -23,7 +23,13 @@ jobs:
         run: rustup target add ${{ matrix.target }}
       - name: build
         working-directory: rust
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          # rel-v57 = ตัว release หลัก (หัวรายการ v57 + เช็คอัปเดตจาก releases/latest) · beta-* ไม่ตั้ง
+          if [[ "$GITHUB_REF_NAME" == rel-v* ]]; then
+            export CCRM_REL="${GITHUB_REF_NAME#rel-v}" CCRM_VER="${GITHUB_REF_NAME#rel-}"
+          fi
+          cargo build --release --locked --target ${{ matrix.target }}
       - name: rename
         shell: bash
         run: |
@@ -46,7 +52,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "${GITHUB_REF_NAME#beta-}" > dist/BETA_VERSION
+          if [[ "$GITHUB_REF_NAME" == beta-* ]]; then echo "${GITHUB_REF_NAME#beta-}" > dist/BETA_VERSION; fi
           ls -la dist
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --prerelease --latest=false --title "$GITHUB_REF_NAME (Rust beta)" \

@@ -12,7 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-const VER: &str = concat!("v", env!("CARGO_PKG_VERSION"), "-beta");
+// release build: CI ตั้ง CCRM_REL=57 → หัวรายการโชว์ v57 + เช็คอัปเดตจาก releases/latest/VERSION · beta ไม่ตั้ง
+const REL: Option<&str> = option_env!("CCRM_REL");
+const VER: &str = match option_env!("CCRM_VER") {
+    Some(v) => v,
+    None => concat!("v", env!("CARGO_PKG_VERSION"), "-beta"),
+};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -53,7 +58,7 @@ fn main() {
 fn legacy_cmd(ctx: &Ctx) -> Command {
     let l = ctx.legacy();
     if !l.is_file() {
-        eprintln!("ไม่พบสคริปต์เดิม ({}) — ติดตั้งใหม่: ccrm update beta", p2s(&l));
+        eprintln!("ไม่พบสคริปต์เดิม ({}) — ติดตั้งใหม่: {}", p2s(&l), if REL.is_some() { "ccrm update" } else { "ccrm update beta" });
         std::process::exit(1);
     }
     #[cfg(windows)]
@@ -174,6 +179,47 @@ fn cmd(name: &str) -> Command {
     Command::new(which(name).unwrap_or_else(|| PathBuf::from(name)))
 }
 
+// ---------------- เช็คเวอร์ชันใหม่ตอนเปิด (release เท่านั้น — เหมือนสคริปต์: รอไม่เกิน 3 วิ, เน็ตหลุดใช้ค่าที่จำไว้) ----------------
+fn check_update(ctx: &Ctx) {
+    let Some(cur) = REL.and_then(|v| v.parse::<u32>().ok()) else { return };
+    let cache = if cfg!(windows) {
+        PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default()).join("ccrm-latest.txt")
+    } else {
+        ctx.home.join(".cache/ccrm-latest")
+    };
+    let url = format!(
+        "https://github.com/cznpsk/ccrm/releases/latest/download/VERSION?ts={}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    );
+    let got = cmd("curl")
+        .args(["-fsSL", "--max-time", "3", &url])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .and_then(|s| s.parse::<u32>().ok());
+    let latest = match got {
+        Some(v) => {
+            if let Some(d) = cache.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(&cache, format!("{}\n", v));
+            Some(v)
+        }
+        None => std::fs::read_to_string(&cache).ok().and_then(|s| s.trim().parse::<u32>().ok()),
+    };
+    let Some(latest) = latest else { return };
+    if latest <= cur {
+        return;
+    }
+    let a = format!("up\tอัพเดทเป็น v{} เลย", latest);
+    let b = format!("skip\tข้ามไปก่อน (ใช้ v{} ต่อ)", cur);
+    if pick(&[&a, &b], "⬆ มีเวอร์ชันใหม่ของ ccrm").starts_with("up") {
+        delegate(ctx, &["update".to_string()]);
+    }
+}
+
 // ---------------- หน้าหลัก ----------------
 fn vault_mounted(ctx: &Ctx) -> bool {
     #[cfg(windows)]
@@ -218,6 +264,7 @@ fn ui(ctx: &Ctx) {
         std::process::exit(1);
     }
     let ic = &ctx.ic;
+    check_update(ctx);
     // ล็อกอยู่ — ปลดก่อน (Enter ว่าง = ออก)
     let mut lock_note = String::new();
     #[cfg(target_os = "macos")]
