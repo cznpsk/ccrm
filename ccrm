@@ -11,7 +11,7 @@
 set -uo pipefail
 
 # build number (VERSION/อัปเดตเทียบเลขนี้) · แสดงผลเป็น v1.<build>
-ver=62
+ver=63
 raw="https://github.com/cznpsk/ccrm/releases/latest/download"
 
 if [[ "${1:-}" == "update" ]]; then
@@ -1580,10 +1580,54 @@ picked=$({ _list "${1:-}" 2>/dev/null || true; } | fzf --multi --delimiter=$'\t'
 
 [[ -n "$picked" ]] || exit 0
 
+# v63: ตัวรันเบื้องหลังของ codex (app-server daemon) ไม่อัปเดตตามตัวโปรแกรม — อัปเดต codex แล้วยังได้รุ่นเก่า
+# เช็กเฉพาะครั้งแรกหลังตัวโปรแกรม codex เปลี่ยน (ลายนิ้วมือไฟล์ ไม่ต้องรัน codex) · รุ่นไม่ตรง = daemon update ก่อนเปิด
+_codex_daemon_sync() {
+  [[ -n "${CCRM_NO_DAEMON_CHECK:-}" ]] && return 0
+  [[ -d "${CODEX_HOME:-$HOME/.codex}" ]] || return 0   # วอลต์ล็อก — ข้าม
+  local exe real f fp cache out cli old v key
+  exe=$(command -v codex) || return 0
+  real=$(cd "$(dirname "$exe")" && cd -P "$(dirname "$(readlink "$exe" || echo "$exe")")" 2>/dev/null && pwd)/$(basename "$(readlink "$exe" || echo "$exe")")
+  f="$(dirname "$(dirname "$real")")/package.json"
+  [[ -f "$f" ]] || f="$real"
+  [[ -f "$f" ]] || return 0
+  fp="${CODEX_HOME:-}|$f|$(_mtime_epoch "$f")|$(_size_bytes "$f")"
+  cache="$HOME/.cache/ccrm-codex-daemon"
+  [[ -f "$cache" ]] && grep -qxF "$fp" "$cache" && return 0
+  _cdx_remember() {
+    key="${fp%%|*}"; mkdir -p "$(dirname "$cache")"
+    { [[ -f "$cache" ]] && awk -F'|' -v k="$key" '$1!=k' "$cache"; echo "$fp"; } > "$cache.tmp" && mv "$cache.tmp" "$cache"
+  }
+  _cdx_ver() { LC_ALL=C grep -o "\"$1\":\"[^\"]*\"" <<< "$2" | head -1 | sed 's/.*:"//;s/"$//'; }
+  out=$(codex app-server daemon version 2>&1 </dev/null)
+  cli=$(_cdx_ver cliVersion "$out")
+  if [[ -z "$cli" ]]; then
+    grep -qiE 'unrecognized|unexpected argument|invalid value' <<< "$out" && _cdx_remember
+    return 0
+  fi
+  old=""
+  for k in appServerVersion managedCodexVersion; do
+    v=$(_cdx_ver "$k" "$out")
+    [[ -n "$v" && "$v" != "$cli" && ", $old, " != *", $v, "* ]] && old="${old:+$old, }$v"
+  done
+  [[ -z "$old" ]] && { _cdx_remember; return 0; }
+  echo "อัปเดตตัวรันเบื้องหลังของ Codex ($old → $cli) ..."
+  if ! out=$(codex app-server daemon update 2>&1 </dev/null); then
+    echo "อัปเดตไม่สำเร็จ — เปิด Codex ต่อ:"; grep -v '^[[:space:]]*$' <<< "$out" | tail -3 | sed 's/^/  /'
+    return 0
+  fi
+  out=$(codex app-server daemon version 2>&1 </dev/null)
+  for k in appServerVersion managedCodexVersion; do
+    v=$(_cdx_ver "$k" "$out"); [[ -n "$v" && "$v" != "$cli" ]] && return 0
+  done
+  _cdx_remember
+}
+
+
 # Ctrl-N / Ctrl-X — เริ่มแชทใหม่ในโฟลเดอร์ที่สั่ง ccrm (print() ขึ้นบรรทัดแรกของผลลัพธ์)
 case "$(head -1 <<< "$picked")" in
   @new-claude) exec claude --dangerously-skip-permissions ;;
-  @new-codex)  exec codex --yolo ;;
+  @new-codex)  _codex_daemon_sync; exec codex --yolo ;;
 esac
 
 spath=$(echo "$picked" | cut -f1)
@@ -1595,6 +1639,7 @@ case "$tag" in
     # เปิดด้วยที่เก็บที่ session นั้นอยู่ (ที่ปกติหรือที่ตั้งผ่าน CODEX_HOME)
     root=$(_codex_root "$spath")
     if [[ "$root" == "$HOME/.codex" ]]; then unset CODEX_HOME; else export CODEX_HOME="$root"; fi
+    _codex_daemon_sync
     exec codex resume "$id" --yolo
     ;;
   kimi)

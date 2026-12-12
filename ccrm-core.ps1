@@ -2007,7 +2007,7 @@ if ($PreviewLine) {
 }
 
 # build number (VERSION/อัปเดตเทียบเลขนี้) · แสดงผลเป็น v1.<build>
-$ver = 62
+$ver = 63
 $verCache = Join-Path $env:LOCALAPPDATA 'ccrm-latest'
 # เช็คเวอร์ชันใหม่ทุกครั้งที่เปิด (รอไม่เกิน 3 วิ) — เน็ตหลุดใช้ค่าล่าสุดที่จำไว้
 $latest = $null
@@ -2104,17 +2104,75 @@ if (-not $picked) {
   exit 0
 }
 
-# v54: codex เด้งทันทีเพราะ background daemon พัง/หาย — ลองซ่อม daemon แล้วเปิดใหม่ ไม่ได้ค่อยเปิดแบบ --no-daemon
+# v63: ตัวรันเบื้องหลังของ codex (app-server daemon) ไม่อัปเดตตามตัวโปรแกรม — อัปเดต codex แล้วยังได้รุ่นเก่า
+# เช็กเฉพาะครั้งแรกหลังตัวโปรแกรม codex เปลี่ยน (ลายนิ้วมือไฟล์ ไม่ต้องรัน codex) · รุ่นไม่ตรง = daemon update ก่อนเปิด
+function Get-CodexFingerprint {
+  $c = Get-Command codex -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $c -or -not $c.Source) { return $null }
+  $d = Split-Path -Parent $c.Source
+  $f = @((Join-Path $d 'node_modules\@openai\codex\package.json'), $c.Source) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+  if (-not $f) { return $null }
+  $i = Get-Item -LiteralPath $f
+  $mt = [DateTimeOffset]::new($i.LastWriteTimeUtc).ToUnixTimeSeconds()
+  return ('{0}|{1}|{2}|{3}' -f [string]$env:CODEX_HOME, $i.FullName, $mt, $i.Length)
+}
+function Get-CodexDaemonVer {
+  $o = (& codex app-server daemon version 2>&1 | ForEach-Object { "$_" }) -join "`n"
+  $j = $null
+  foreach ($l in ($o -split "`n")) { if ($l.Trim().StartsWith('{')) { try { $j = $l.Trim() | ConvertFrom-Json; break } catch {} } }
+  return @{ Json = $j; Out = $o; Ok = ($LASTEXITCODE -eq 0) }
+}
+function Sync-CodexDaemon {
+  if ($env:CCRM_NO_DAEMON_CHECK) { return }
+  $ch = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+  if (-not (Test-Path -LiteralPath $ch -PathType Container)) { return }   # วอลต์ล็อก — ข้าม
+  $fp = Get-CodexFingerprint
+  if (-not $fp) { return }
+  $cache = Join-Path $env:LOCALAPPDATA 'ccrm-codex-daemon'
+  $lines = @(if (Test-Path -LiteralPath $cache) { Get-Content -LiteralPath $cache -Encoding UTF8 })
+  if ($lines -contains $fp) { return }
+  $remember = {
+    $key = ($fp -split '\|')[0]
+    $keep = @($lines | Where-Object { $_ -and (($_ -split '\|')[0] -ne $key) }) + $fp
+    [System.IO.File]::WriteAllText($cache, (($keep -join "`n") + "`n"))
+  }
+  $v = Get-CodexDaemonVer
+  $j = $v.Json
+  if (-not $j -or -not $j.cliVersion) {
+    if ($v.Out -match 'unrecognized|unexpected argument|invalid value') { & $remember }
+    return
+  }
+  $cli = [string]$j.cliVersion
+  $old = @(@($j.appServerVersion, $j.managedCodexVersion) | Where-Object { $_ -and ([string]$_ -ne $cli) } | Select-Object -Unique)
+  if ($old.Count -eq 0) { & $remember; return }
+  Write-Host ("อัปเดตตัวรันเบื้องหลังของ Codex ({0} → {1}) ..." -f ($old -join ', '), $cli)
+  $o = (& codex app-server daemon update 2>&1 | ForEach-Object { "$_" })
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host 'อัปเดตไม่สำเร็จ — เปิด Codex ต่อ:'
+    $o | Where-Object { $_.Trim() } | Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
+    return
+  }
+  $j2 = (Get-CodexDaemonVer).Json
+  if ($j2 -and (@(@($j2.appServerVersion, $j2.managedCodexVersion) | Where-Object { $_ -and ([string]$_ -ne $cli) }).Count -eq 0)) { & $remember }
+}
+
+# v54/v63: codex เด้งทันทีเพราะ background daemon พัง/เก่า/หาย — daemon update ก่อน → daemon start → --no-daemon
 function Invoke-Codex([string[]]$a) {
+  Sync-CodexDaemon
   $t0 = Get-Date
   & codex @a
   if ($LASTEXITCODE -eq 0 -or ((Get-Date) - $t0).TotalSeconds -gt 20) { return }
-  Write-Host ''
-  Write-Host "Codex ปิดทันที (exit $LASTEXITCODE) — ลองซ่อมตัวรันเบื้องหลังแล้วเปิดใหม่..."
-  & codex app-server daemon start 2>&1 | Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
-  $t0 = Get-Date
-  & codex @a
-  if ($LASTEXITCODE -eq 0 -or ((Get-Date) - $t0).TotalSeconds -gt 20) { return }
+  $code = $LASTEXITCODE
+  foreach ($step in @(@('update', 'อัปเดตตัวรันเบื้องหลัง'), @('start', 'เปิดตัวรันเบื้องหลังใหม่'))) {
+    Write-Host ''
+    Write-Host ("Codex ปิดทันที (exit {0}) — ลอง{1}แล้วเปิดใหม่..." -f $code, $step[1])
+    & codex app-server daemon $step[0] 2>&1 | ForEach-Object { "$_" } | Where-Object { $_.Trim() } | Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
+    if ($LASTEXITCODE -ne 0) { continue }
+    $t0 = Get-Date
+    & codex @a
+    if ($LASTEXITCODE -eq 0 -or ((Get-Date) - $t0).TotalSeconds -gt 20) { return }
+    $code = $LASTEXITCODE
+  }
   Write-Host ''
   Write-Host 'ยังไม่ได้ — เปิดแบบไม่ใช้ตัวรันเบื้องหลัง (--no-daemon)...'
   & codex @a --no-daemon

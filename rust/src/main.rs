@@ -462,10 +462,157 @@ fn run_wait(c: &mut Command) -> (i32, f64) {
     (code, t0.elapsed().as_secs_f64())
 }
 
-/// codex เด้งทันทีเพราะ background daemon พัง/หาย — ลองซ่อม daemon แล้วเปิดใหม่ ไม่ได้ค่อยเปิดแบบ --no-daemon
-fn invoke_codex(a: &[&str], env_set: Option<&Path>) -> ! {
+/// รันคำสั่ง codex แบบจับผล มีเวลาจำกัด (ตัวรันเบื้องหลังค้าง ต้องไม่ทำให้ ccrm ค้างตาม) — None = เรียกไม่ได้/เกินเวลา
+fn codex_out(args: &[&str], env_set: Option<&Path>, secs: u64) -> Option<(bool, String)> {
+    let mut c = cmd("codex");
+    c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    match env_set {
+        Some(r) => c.env("CODEX_HOME", r),
+        None => c.env_remove("CODEX_HOME"),
+    };
+    let mut ch = c.spawn().ok()?;
+    let (mut so, mut se) = (ch.stdout.take()?, ch.stderr.take()?);
+    let t_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = so.read_to_end(&mut b);
+        b
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = se.read_to_end(&mut b);
+        b
+    });
+    let t0 = Instant::now();
+    let st = loop {
+        match ch.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if t0.elapsed().as_secs() >= secs => {
+                let _ = ch.kill();
+                let _ = ch.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => return None,
+        }
+    };
+    let mut all = String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned();
+    all.push_str(&String::from_utf8_lossy(&t_err.join().unwrap_or_default()));
+    Some((st.success(), all))
+}
+
+fn print_tail(s: &str, n: usize) {
+    let ls: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
+    for l in &ls[ls.len().saturating_sub(n)..] {
+        println!("  {}", l);
+    }
+}
+
+/// ลายนิ้วมือของตัวโปรแกรม codex ที่ติดตั้ง — เปลี่ยนเมื่ออัปเดต codex (npm/brew/ตัวเดี่ยว) โดยไม่ต้องรัน codex
+fn codex_fingerprint(env_set: Option<&Path>) -> Option<String> {
+    let exe = which("codex")?;
+    let real = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+    let mut cands: Vec<PathBuf> = Vec::new();
+    // npm (Mac/Linux): bin/codex → node_modules/@openai/codex/bin/codex.js
+    if let Some(pkg) = real.parent().and_then(Path::parent) {
+        cands.push(pkg.join("package.json"));
+    }
+    // npm (Windows): %APPDATA%\npm\codex.cmd + node_modules\@openai\codex
+    if let Some(d) = exe.parent() {
+        cands.push(d.join("node_modules").join("@openai").join("codex").join("package.json"));
+    }
+    cands.push(real.clone());
+    let f = cands.into_iter().find(|p| p.is_file())?;
+    let m = std::fs::metadata(&f).ok()?;
+    let mt = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some(format!("{}|{}|{}|{}", env_set.map(p2s).unwrap_or_default(), p2s(&f), mt, m.len()))
+}
+
+fn codex_daemon_cache(ctx: &Ctx) -> PathBuf {
+    #[cfg(windows)]
+    {
+        ctx.lad.join("ccrm-codex-daemon")
+    }
+    #[cfg(not(windows))]
+    {
+        ctx.home.join(".cache").join("ccrm-codex-daemon")
+    }
+}
+
+/// ตัวรันเบื้องหลังของ codex (app-server daemon) ไม่อัปเดตตามตัวโปรแกรม — อัปเดต codex แล้วยังได้รุ่นเก่า
+/// เช็กเฉพาะครั้งแรกหลังตัวโปรแกรม codex เปลี่ยน (ลายนิ้วมือไฟล์ ไม่ต้องรัน codex) · รุ่นไม่ตรง = daemon update ก่อนเปิด
+fn codex_daemon_sync(ctx: &Ctx, env_set: Option<&Path>) {
+    if env::var_os("CCRM_NO_DAEMON_CHECK").is_some() {
+        return;
+    }
+    // ที่เก็บของ codex ต้องเปิดอยู่ (วอลต์ล็อก = ~/.codex หาย) — ไม่งั้นข้าม ให้ codex แจ้งเอง
+    let home = env_set.map(Path::to_path_buf).unwrap_or_else(|| ctx.home.join(".codex"));
+    if !home.is_dir() {
+        return;
+    }
+    let Some(fp) = codex_fingerprint(env_set) else { return };
+    let cache = codex_daemon_cache(ctx);
+    let lines: Vec<String> = std::fs::read_to_string(&cache).unwrap_or_default().lines().map(String::from).collect();
+    if lines.contains(&fp) {
+        return;
+    }
+    let remember = || {
+        let key = fp.split('|').next().unwrap_or("").to_string();
+        let mut keep: Vec<String> = lines.iter().filter(|l| l.split('|').next().unwrap_or("") != key).cloned().collect();
+        keep.push(fp.clone());
+        if let Some(d) = cache.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(&cache, keep.join("\n") + "\n");
+    };
+    let Some((ok, out)) = codex_out(&["app-server", "daemon", "version"], env_set, 10) else { return };
+    let j: serde_json::Value = out.lines().find_map(|l| serde_json::from_str(l.trim()).ok()).unwrap_or(serde_json::Value::Null);
+    let Some(cli) = j["cliVersion"].as_str().filter(|s| !s.is_empty()) else {
+        // codex รุ่นที่ไม่มีคำสั่ง daemon — ไม่ต้องทำอะไร (จำไว้ ไม่ต้องลองอีก)
+        if !ok || j.is_null() {
+            let lo = out.to_lowercase();
+            if lo.contains("unrecognized") || lo.contains("unexpected argument") || lo.contains("invalid value") {
+                remember();
+            }
+        }
+        return;
+    };
+    let mut old: Vec<String> = Vec::new();
+    for k in ["appServerVersion", "managedCodexVersion"] {
+        if let Some(v) = j[k].as_str().filter(|v| !v.is_empty() && *v != cli) {
+            if !old.contains(&v.to_string()) {
+                old.push(v.to_string());
+            }
+        }
+    }
+    if old.is_empty() {
+        remember();
+        return;
+    }
+    println!("อัปเดตตัวรันเบื้องหลังของ Codex ({} → {}) ...", old.join(", "), cli);
+    match codex_out(&["app-server", "daemon", "update"], env_set, 180) {
+        Some((true, _)) => {
+            // ยืนยันว่าตรงแล้วจริง ค่อยจำ — ไม่ตรงรอบหน้าลองใหม่
+            let fixed = codex_out(&["app-server", "daemon", "version"], env_set, 10)
+                .and_then(|(_, o)| o.lines().find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok()))
+                .map(|v| ["appServerVersion", "managedCodexVersion"].iter().all(|k| v[*k].as_str().is_none_or(|x| x.is_empty() || x == cli)))
+                .unwrap_or(false);
+            if fixed {
+                remember();
+            }
+        }
+        Some((false, o)) => {
+            println!("อัปเดตไม่สำเร็จ — เปิด Codex ต่อ:");
+            print_tail(&o, 3);
+        }
+        None => println!("อัปเดตนานเกินไป — ข้าม เปิด Codex ต่อ"),
+    }
+}
+
+/// codex เด้งทันทีเพราะ background daemon พัง/เก่า/หาย — daemon update ก่อน → daemon start → --no-daemon
+fn invoke_codex(ctx: &Ctx, a: &[&str], env_set: Option<&Path>) -> ! {
     #[cfg(unix)]
     ignore_sigint();
+    codex_daemon_sync(ctx, env_set);
     let mk = |extra: &[&str]| {
         let mut c = cmd("codex");
         c.args(a).args(extra);
@@ -475,22 +622,28 @@ fn invoke_codex(a: &[&str], env_set: Option<&Path>) -> ! {
         };
         c
     };
-    let (code, t) = run_wait(&mut mk(&[]));
+    let (mut code, t) = run_wait(&mut mk(&[]));
     if code == 0 || t > 20.0 {
         std::process::exit(code);
     }
-    println!();
-    println!("Codex ปิดทันที (exit {}) — ลองซ่อมตัวรันเบื้องหลังแล้วเปิดใหม่...", code);
-    if let Ok(o) = cmd("codex").args(["app-server", "daemon", "start"]).stdin(Stdio::null()).output() {
-        let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-        let ls: Vec<&str> = all.lines().collect();
-        for l in &ls[ls.len().saturating_sub(3)..] {
-            println!("  {}", l);
+    for (sub, msg) in [("update", "อัปเดตตัวรันเบื้องหลัง"), ("start", "เปิดตัวรันเบื้องหลังใหม่")] {
+        println!();
+        println!("Codex ปิดทันที (exit {}) — ลอง{}แล้วเปิดใหม่...", code, msg);
+        let ok = match codex_out(&["app-server", "daemon", sub], env_set, 180) {
+            Some((ok, o)) => {
+                print_tail(&o, 3);
+                ok
+            }
+            None => false,
+        };
+        if !ok {
+            continue;
         }
-    }
-    let (code, t) = run_wait(&mut mk(&[]));
-    if code == 0 || t > 20.0 {
-        std::process::exit(code);
+        let (c2, t) = run_wait(&mut mk(&[]));
+        if c2 == 0 || t > 20.0 {
+            std::process::exit(c2);
+        }
+        code = c2;
     }
     println!();
     println!("ยังไม่ได้ — เปิดแบบไม่ใช้ตัวรันเบื้องหลัง (--no-daemon)...");
@@ -522,7 +675,7 @@ fn resume(ctx: &Ctx, picked: &str) {
             c.arg("--dangerously-skip-permissions");
             c
         }),
-        "@new-codex" => invoke_codex(&["--yolo"], env::var_os("CODEX_HOME").map(PathBuf::from).as_deref()),
+        "@new-codex" => invoke_codex(ctx, &["--yolo"], env::var_os("CODEX_HOME").map(PathBuf::from).as_deref()),
         _ => {}
     }
     let mut f = picked.split('\t');
@@ -539,7 +692,7 @@ fn resume(ctx: &Ctx, picked: &str) {
             let root = list::codex_root(&spath);
             let def = ctx.home.join(".codex");
             let env_set = if ctx::same_path(&p2s(&root), &p2s(&def)) { None } else { Some(root.as_path()) };
-            invoke_codex(&["resume", &id, "--yolo"], env_set);
+            invoke_codex(ctx, &["resume", &id, "--yolo"], env_set);
         }
         "kimi" => {
             let st = json_file(&spath.join("state.json"));
